@@ -1,5 +1,5 @@
 // Voice summary prompt constants and builders for Magrobot
-// Design §7.1 (base template), §7.2 (relaxed-resume addendum — S2 stub)
+// Design §7.1 (base template), §7.2 (relaxed-resume addendum), §7.3 (needs_input resume)
 
 /**
  * Base system prompt appended to every normal claude run.
@@ -32,19 +32,21 @@ COMMITS
 - After completing a task, auto-commit your changes with a Conventional Commit message in English (e.g. "feat: ..."). Do NOT push. Pushing is a critical action (see above).`;
 
 /**
- * S2 stub — full implementation in S2.
  * Builds the relaxed-resume addendum appended when resuming with a confirmed action.
- * Design §7.2
+ * Design §7.2 — strictly constrains claude to execute only the one confirmed action.
  */
-export function buildResumeAddendum(_confirmedAction: string): string {
-  return "";
+export function buildResumeAddendum(confirmedAction: string): string {
+  return `
+You received explicit user confirmation for EXACTLY this action:
+  <confirmed>${confirmedAction}</confirmed>
+Execute ONLY that action, then immediately output your <voice_summary> and stop.
+Do not run any other command. Do not chain follow-up actions.`;
 }
 
 /**
- * S2 stub — full implementation in S2.
  * Builds the needs_input resume prompt prefix.
- * Design §7.3
+ * Design §7.3 — prepended to the user's answer when resuming an INPUT_PENDING session.
  */
-export function buildInputResumePrompt(_answer: string): string {
-  return "";
+export function buildInputResumePrompt(answer: string): string {
+  return `El usuario respondió: "${answer}". Continuá la tarea.`;
 }
