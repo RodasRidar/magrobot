@@ -22,7 +22,7 @@
 
 ## Slice S1 — Full Usable Voice Pipeline
 
-**Status:** COMPLETED 2026-07-07 — implemented on `feat/s1-voice-pipeline`; verification gate green (tsc + 129 vitest tests); Judgment Day dual review APPROVED after 5 rounds / 3 fix iterations (findings and deferrals recorded in S2-T0).
+**Status:** COMPLETED 2026-07-07 — implemented on `feat/s1-voice-pipeline`; all 16 tasks shipped; verification gate green (tsc + 129 vitest tests); Judgment Day dual review APPROVED after 5 rounds / 3 fix iterations (findings and deferrals recorded in S2-T0).
 **PR boundary:** Everything in S1 ships as one PR against `main`.
 **Exit criterion:** A spoken voice note drives a real Claude task in a selected repo and returns a spoken voice reply. The blocklist is active. Auth silence works. Queue and persistence survive restart.
 
@@ -656,12 +656,13 @@
 
 ## Slice S3 — Operability & Docs
 
+**Status:** COMPLETED 2026-07-07 — implemented on `feat/s3-operability-docs`; all 4 tasks done. Fresh-context accuracy review caught 2 launchd-plist CRITICALs (hardcoded Intel node path; fragile tsx invocation) and a WHISPER_MODEL default that didn't exist on Apple Silicon — all fixed; README/setup.sh/plist neutralized to professional Spanish. 223 vitest tests still green.
 **PR boundary:** Stacked on S2 (or against main after S2 merges).
 **Exit criterion:** A fresh Mac can install and run Magrobot as a launchd daemon from the docs alone.
 
 ---
 
-### S3-T1 — .env.example, repos.json.example (finalize from S1 stubs)
+### S3-T1 — .env.example, repos.json.example (finalize from S1 stubs) [x]
 
 **Files touched:**
 - `.env.example` (update with any S2-added variables)
@@ -677,7 +678,7 @@
 
 ---
 
-### S3-T2 — setup.sh
+### S3-T2 — setup.sh [x]
 
 **Files touched:**
 - `setup.sh`
@@ -700,7 +701,7 @@
 
 ---
 
-### S3-T3 — README.md (Spanish, ASCII diagram, launchd, Fase 2)
+### S3-T3 — README.md (Spanish, ASCII diagram, launchd, Fase 2) [x]
 
 **Files touched:**
 - `README.md`
@@ -720,7 +721,7 @@
 
 ---
 
-### S3-T4 — launchd .plist template
+### S3-T4 — launchd .plist template [x]
 
 **Files touched:**
 - `magrobot.plist.example`

@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  com.magrobot.daemon.plist — plantilla de agente launchd para Magrobot
+
+  Instrucciones:
+  1. Copia este archivo a ~/Library/LaunchAgents/com.magrobot.daemon.plist
+  2. Reemplaza INSTALL_PATH con la ruta absoluta al directorio del repositorio
+     (por ejemplo: /Users/richard/dev/Magrobot)
+  3. Reemplaza USERNAME con tu nombre de usuario de macOS (whoami)
+  4. Cárgalo con:
+       launchctl load ~/Library/LaunchAgents/com.magrobot.daemon.plist
+  5. Para detenerlo y descargarlo:
+       launchctl unload ~/Library/LaunchAgents/com.magrobot.daemon.plist
+  6. Ver logs en tiempo real:
+       tail -f INSTALL_PATH/Magrobot.log
+-->
+<plist version="1.0">
+<dict>
+
+  <!-- Identificador único del agente -->
+  <key>Label</key>
+  <string>com.magrobot.daemon</string>
+
+  <!-- Comando a ejecutar. Se invoca directamente el binario local de tsx
+       (instalado por npm/pnpm) para no depender de la ruta de node ni de una
+       instalación global. Reemplace INSTALL_PATH por la ruta absoluta del repo. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>INSTALL_PATH/node_modules/.bin/tsx</string>
+    <string>INSTALL_PATH/src/index.ts</string>
+  </array>
+
+  <!-- Directorio de trabajo (reemplace INSTALL_PATH) -->
+  <key>WorkingDirectory</key>
+  <string>INSTALL_PATH</string>
+
+  <!-- IMPORTANTE: la aplicación lee la configuración desde process.env (no usa
+       dotenv), y launchd NO carga el archivo .env automáticamente. Debe declarar
+       aquí las variables requeridas, o usar un wrapper script que exporte el .env
+       antes de lanzar tsx. Como mínimo defina BOT_TOKEN y AUTHORIZED_CHAT_ID. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/USERNAME</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>BOT_TOKEN</key>
+    <string>REEMPLAZAR_CON_TU_TOKEN</string>
+    <key>AUTHORIZED_CHAT_ID</key>
+    <string>REEMPLAZAR_CON_TU_CHAT_ID</string>
+    <key>WHISPER_MODEL</key>
+    <string>/opt/homebrew/share/whisper-cpp/models/ggml-small.bin</string>
+  </dict>
+
+  <!-- Reiniciar automáticamente si el proceso termina -->
+  <key>KeepAlive</key>
+  <true/>
+
+  <!-- Iniciar cuando se carga el agente -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- Salida estándar → log (reemplace INSTALL_PATH) -->
+  <key>StandardOutPath</key>
+  <string>INSTALL_PATH/Magrobot.log</string>
+
+  <!-- Errores estándar → log (reemplace INSTALL_PATH) -->
+  <key>StandardErrorPath</key>
+  <string>INSTALL_PATH/Magrobot.log</string>
+
+  <!-- Tiempo mínimo entre reinicios ante fallos consecutivos (segundos) -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+</dict>
+</plist>

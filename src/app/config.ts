@@ -72,8 +72,10 @@ export function loadConfig(): Config {
 
   const heartbeatMs = parseInt(process.env["HEARTBEAT_MS"] ?? "180000", 10);
 
+  // Default matches where setup.sh downloads the model on Apple Silicon Homebrew.
   const whisperModel =
-    process.env["WHISPER_MODEL"] ?? "/usr/local/share/whisper/ggml-small.bin";
+    process.env["WHISPER_MODEL"] ??
+    "/opt/homebrew/share/whisper-cpp/models/ggml-small.bin";
 
   const statePath =
     process.env["STATE_PATH"] ??
