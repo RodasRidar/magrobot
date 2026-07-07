@@ -1,10 +1,11 @@
-// FIFO queue processor — S1: IDLE→GATE flow, RECOVERY check, error handling
+// FIFO queue processor — S1 + S2: IDLE→GATE flow, RECOVERY check, DIRTY_REPO, CONFIRM, INPUT
 // Design §1.3, §14 (queue-processor section)
 
 import type { Job } from "../core/types.js";
 import type { FsmContext } from "../core/fsm.js";
 import { transition } from "../core/fsm.js";
 import type { PendingController } from "./pending-controller.js";
+import { DirtyRepoError, NeedsConfirmationError, NeedsInputError } from "./pending-controller.js";
 import type { ClaudeRunner } from "../adapters/claude/runner.js";
 import type { Stt } from "../adapters/stt/transcribe.js";
 import type { StateStore } from "../adapters/persistence/fs-store.js";
@@ -123,21 +124,25 @@ export function createQueueProcessor(deps: QueueProcessorDeps): QueueProcessor {
         deps.onFsmCtxChange(gateResult.next);
 
         // Step 3: run pending-controller to present gate and await answer
-        const gateOutcome = await deps.pendingController.runGate(
+        // Returns AnswerClass (affirm/negate/ambiguous/keyword) — S2-T0 unification
+        const gateAnswer = await deps.pendingController.runGate(
           job,
           transcription,
           gateResult.effects
         );
 
-        if (gateOutcome === "discard") {
-          log(`[queue] Job ${job.id} discarded at gate`);
-          const dropResult = transition(deps.getFsmCtx(), {
-            kind: "answer",
-            classified: "negate",
-          });
-          deps.onFsmCtxChange(dropResult.next);
-          await deps.pendingController.executeEffects(dropResult.effects);
-          // Persist queue after discard so the dropped job is removed from disk (REQ-PERSIST-1)
+        // Step 4: apply FSM transition with the full answer class
+        const answerResult = transition(deps.getFsmCtx(), {
+          kind: "answer",
+          classified: gateAnswer,
+        });
+        deps.onFsmCtxChange(answerResult.next);
+        await deps.pendingController.executeEffects(answerResult.effects);
+
+        // If the answer was not affirm, the job is discarded/re-enqueued — stop here
+        if (gateAnswer !== "affirm") {
+          log(`[queue] Job ${job.id} gate answered: ${gateAnswer} — not running claude`);
+          // Persist queue after discard/ambiguous so the dropped job is removed from disk
           await deps.persistQueue([...queue]).catch((err: unknown) => {
             const detail = err instanceof Error ? err.message : String(err);
             logError("[queue] Failed to persist queue after job discard", detail);
@@ -149,22 +154,219 @@ export function createQueueProcessor(deps: QueueProcessorDeps): QueueProcessor {
           return;
         }
 
-        // Step 4: affirmed — transition to IDLE and run claude
-        const affirmedResult = transition(deps.getFsmCtx(), {
-          kind: "answer",
-          classified: "affirm",
-        });
-        deps.onFsmCtxChange(affirmedResult.next);
-        await deps.pendingController.executeEffects(affirmedResult.effects);
+        // Step 5: affirmed — execute the task via claude runner (handled by pending controller)
+        try {
+          await deps.pendingController.runClaudeTask(job);
+        } catch (err: unknown) {
+          if (err instanceof DirtyRepoError) {
+            // DIRTY_REPO flow: fire FSM event and block until answer (S2-T8)
+            log(`[queue] Dirty repo detected for job ${job.id} — entering DIRTY_REPO_PENDING`);
+            const dirtyResult = transition(deps.getFsmCtx(), {
+              kind: "dirty_repo",
+              jobId: job.id,
+            });
+            deps.onFsmCtxChange(dirtyResult.next);
+            await deps.pendingController.executeEffects(dirtyResult.effects);
 
-        // Step 5: execute the task via claude runner (handled by pending controller)
-        await deps.pendingController.runClaudeTask(job);
+            // Wait for the user's dirty-repo answer
+            const dirtyAnswer = await deps.pendingController.runGate(
+              job,
+              dirtyResult.next.pending?.prompt ?? "¿Continuamos con la tarea?",
+              [] // effects already executed above
+            );
+
+            const dirtyAnswerResult = transition(deps.getFsmCtx(), {
+              kind: "answer",
+              classified: dirtyAnswer,
+            });
+            deps.onFsmCtxChange(dirtyAnswerResult.next);
+            await deps.pendingController.executeEffects(dirtyAnswerResult.effects);
+
+            if (dirtyAnswer === "affirm") {
+              // Re-run skipping the dirty check — user explicitly confirmed "proceed anyway".
+              // CRITICAL-4: route NeedsConfirmationError/NeedsInputError from this second run
+              // the same way as from the primary run so they are NOT silently dropped.
+              try {
+                await deps.pendingController.runClaudeTask(job, true);
+              } catch (innerErr: unknown) {
+                if (innerErr instanceof NeedsConfirmationError) {
+                  const confirmResult2 = transition(deps.getFsmCtx(), {
+                    kind: "needs_confirmation",
+                    jobId: job.id,
+                    action: innerErr.action,
+                    resumeSessionId: innerErr.sessionId,
+                    taskTranscript: job.transcript ?? undefined,
+                  });
+                  deps.onFsmCtxChange(confirmResult2.next);
+                  await deps.pendingController.executeEffects(confirmResult2.effects);
+                  const confirmAnswer2 = await deps.pendingController.runGate(
+                    job,
+                    confirmResult2.next.pending?.prompt ?? `¿Confirmás ${innerErr.action}?`,
+                    []
+                  );
+                  // FIX 1: capture pending BEFORE transitioning FSM to IDLE
+                  const confirmPending2 = confirmResult2.next.pending!;
+                  const confirmAnswerResult2 = transition(deps.getFsmCtx(), {
+                    kind: "answer",
+                    classified: confirmAnswer2,
+                  });
+                  deps.onFsmCtxChange(confirmAnswerResult2.next);
+                  await deps.pendingController.executeEffects(
+                    confirmAnswerResult2.effects.filter((fx) => fx.effect === "PersistState")
+                  );
+                  if (confirmAnswer2 === "affirm") {
+                    // FIX 1: drive the resume directly with the captured pending (never reads null ctx)
+                    // FIX 2: resumeConfirmed loops on nested confirm/input outcomes (no deadlock)
+                    // REGRESSION-4: use job.repo directly; confirmPending2.repo may be "" when
+                    // entered from IDLE (pending was null), but resumeConfirmed falls back to job.repo
+                    await deps.pendingController.resumeConfirmed(job, {
+                      ...confirmPending2,
+                      repo: confirmPending2.repo || job.repo,
+                    });
+                  } else {
+                    await deps.pendingController.executeEffects(
+                      confirmAnswerResult2.effects.filter((fx) => fx.effect !== "PersistState")
+                    );
+                  }
+                } else if (innerErr instanceof NeedsInputError) {
+                  const inputResult2 = transition(deps.getFsmCtx(), {
+                    kind: "needs_input",
+                    jobId: job.id,
+                    question: innerErr.question,
+                    resumeSessionId: innerErr.sessionId,
+                  });
+                  deps.onFsmCtxChange(inputResult2.next);
+                  const inputAnswer2 = await deps.pendingController.runInputGate(job, inputResult2.effects);
+                  if (inputAnswer2 !== null) {
+                    const inputAnswerResult2 = transition(deps.getFsmCtx(), {
+                      kind: "answer",
+                      classified: "affirm",
+                    });
+                    deps.onFsmCtxChange(inputAnswerResult2.next);
+                    await deps.pendingController.executeEffects(
+                      inputAnswerResult2.effects.filter((fx) => fx.effect === "PersistState")
+                    );
+                    await deps.pendingController.resumeWithAnswer(job, inputResult2.next.pending!, inputAnswer2);
+                  } else {
+                    await deps.pendingController.reportError(job, "Pregunta cancelada.", "User cancelled INPUT");
+                    deps.onFsmCtxChange({ state: "IDLE", pending: null });
+                    await deps.pendingController.executeEffects([{ effect: "PersistState" }]);
+                  }
+                } else {
+                  throw innerErr;
+                }
+              }
+            } else {
+              log(`[queue] Job ${job.id} dropped due to dirty repo answer: ${dirtyAnswer}`);
+              await deps.persistQueue([...queue]).catch(() => undefined);
+              current = null;
+              startedAt = null;
+              running = false;
+              await this.advance();
+              return;
+            }
+          } else if (err instanceof NeedsConfirmationError) {
+            // CONFIRM flow: fire FSM event → speak/button → wait for owner (S2-T8)
+            log(`[queue] Job ${job.id} needs confirmation for: ${err.action}`);
+            const confirmResult = transition(deps.getFsmCtx(), {
+              kind: "needs_confirmation",
+              jobId: job.id,
+              action: err.action,
+              resumeSessionId: err.sessionId,
+              // WARNING-B: thread original task transcript so ambiguous re-enqueue uses the dictation
+              taskTranscript: job.transcript ?? undefined,
+            });
+            deps.onFsmCtxChange(confirmResult.next);
+            await deps.pendingController.executeEffects(confirmResult.effects);
+
+            // Wait for the owner's confirm/abort answer
+            const confirmAnswer = await deps.pendingController.runGate(
+              job,
+              confirmResult.next.pending?.prompt ?? `¿Confirmás ${err.action}?`,
+              [] // effects already executed above
+            );
+
+            // FIX 1: capture pending BEFORE onFsmCtxChange(IDLE) — pending is non-null here.
+            // After onFsmCtxChange the FSM is IDLE and pending=null; reading it after is the bug.
+            const confirmPending = confirmResult.next.pending!;
+            const confirmAnswerResult = transition(deps.getFsmCtx(), {
+              kind: "answer",
+              classified: confirmAnswer,
+            });
+            deps.onFsmCtxChange(confirmAnswerResult.next);
+            // Persist IDLE state; skip ResumeConfirmed/AbortAction effects (handled below)
+            await deps.pendingController.executeEffects(
+              confirmAnswerResult.effects.filter((fx) => fx.effect === "PersistState")
+            );
+
+            if (confirmAnswer === "affirm") {
+              // FIX 1: drive the resume directly with the captured pending (never reads null ctx)
+              // FIX 2: resumeConfirmed loops on nested confirm/input outcomes (no deadlock)
+              // REGRESSION-4: confirmPending.repo may be "" when NeedsConfirmationError is thrown
+              // from IDLE (the FSM `pending?.repo ?? ""` fallback). Use job.repo as the source of truth.
+              await deps.pendingController.resumeConfirmed(job, {
+                ...confirmPending,
+                repo: confirmPending.repo || job.repo,
+              });
+            } else {
+              // negate / ambiguous: execute AbortAction/EnqueueAsTask/DropJob effects
+              await deps.pendingController.executeEffects(
+                confirmAnswerResult.effects.filter((fx) => fx.effect !== "PersistState")
+              );
+            }
+          } else if (err instanceof NeedsInputError) {
+            // INPUT flow: fire FSM event → relay question → block until answer → resume.
+            // MUST keep running=true for the entire wait so REQ-QUEUE-1 (one process at a time)
+            // holds for INPUT exactly as it does for CONFIRM and DIRTY_REPO (CRITICAL-1).
+            log(`[queue] Job ${job.id} needs input: ${err.question}`);
+            const inputResult = transition(deps.getFsmCtx(), {
+              kind: "needs_input",
+              jobId: job.id,
+              question: err.question,
+              resumeSessionId: err.sessionId,
+            });
+            deps.onFsmCtxChange(inputResult.next);
+
+            // runInputGate: executes effects (RelayQuestion, PersistState) then blocks
+            const inputAnswer = await deps.pendingController.runInputGate(job, inputResult.effects);
+
+            if (inputAnswer === null) {
+              // User cancelled (escape hatch) — abort INPUT, notify, continue queue
+              log(`[queue] Job ${job.id} INPUT cancelled by user`);
+              await deps.pendingController.reportError(job, "Pregunta cancelada.", "User cancelled INPUT");
+              deps.onFsmCtxChange({ state: "IDLE", pending: null });
+              await deps.pendingController.executeEffects([{ effect: "PersistState" }]);
+            } else {
+              // Transition FSM to IDLE and resume with the answer inline (running stays true)
+              const inputAnswerResult = transition(deps.getFsmCtx(), {
+                kind: "answer",
+                classified: "affirm",
+              });
+              deps.onFsmCtxChange(inputAnswerResult.next);
+              // Persist IDLE state before resuming
+              await deps.pendingController.executeEffects(
+                inputAnswerResult.effects.filter((fx) => fx.effect === "PersistState")
+              );
+              // Resume inline — this is the actual runner.run call (CRITICAL-1)
+              const currentPending = inputResult.next.pending!;
+              await deps.pendingController.resumeWithAnswer(job, currentPending, inputAnswer);
+            }
+          } else {
+            throw err;
+          }
+        }
 
       } catch (err: unknown) {
         const detail = err instanceof Error ? err.message : String(err);
         logError(`[queue] Unhandled error in job ${job.id}`, detail);
         await deps.pendingController.reportError(job, "Error procesando la tarea.", detail);
         deps.onFsmCtxChange({ state: "IDLE", pending: null });
+        // WARNING-E: persist the IDLE state so disk and memory agree after a crash in a catch arm.
+        // Without this, disk still shows a pending state; next restart would RECOVERing a dead pending.
+        await deps.pendingController.executeEffects([{ effect: "PersistState" }]).catch((persistErr: unknown) => {
+          const persistDetail = persistErr instanceof Error ? persistErr.message : String(persistErr);
+          logError("[queue] Failed to persist IDLE state after error recovery", persistDetail);
+        });
       } finally {
         current = null;
         startedAt = null;

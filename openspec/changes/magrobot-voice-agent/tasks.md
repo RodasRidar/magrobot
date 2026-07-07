@@ -404,6 +404,7 @@
 
 ## Slice S2 — Interactive Control Layer
 
+**Status:** COMPLETED 2026-07-07 — implemented on `feat/s2-interactive-control` (stacked on merged S1); verification gate green (tsc + 223 vitest tests); the 4 live CLI security probes were run on the target machine (key finding: `--allowedTools` is a strict whitelist → confirmed-action resume is single-command-isolated by construction); Judgment Day dual review APPROVED after 4 rounds / 3 fix iterations (round 1 caught 3 security CRITICALs in the confirmation layer, round 2 caught the ResumeConfirmed no-op + nested-resume deadlock — all fixed and re-verified).
 **PR boundary:** Stacked on S1 branch; targets S1 after merge (or stacks on S1 PR if chain_strategy = feature-branch-chain).
 **Exit criterion:** AC-2 (spoken confirmation of push) and the full FSM (all 6 states) work end to end. All reserved keywords recognized. All integration tests pass.
 
@@ -411,9 +412,9 @@
 
 ### S2-T0 — Unify ambiguous-gate handling through FSM EnqueueAsTask effect
 
-- [ ] Unify ambiguous-gate handling through the FSM EnqueueAsTask effect (currently handled directly in bot.ts; EnqueueAsTask is a no-op stub) — see JD round 2 findings.
-- [ ] Re-enter a gate-pending job after restart recovery: a job in mid-GATE at crash time is off-queue and is lost on recovery affirm even though the announcement mentions it. Persist the in-flight job with the pending and re-enqueue it on affirm — see JD round 4 finding NF-3. (Known S1 limitation; only hit by a crash exactly during an open gate.)
-- [ ] Add clear() to the makeQueue() test mock in tests/integration/telegram.test.ts (interface drift; tests are excluded from tsconfig so TS does not catch it) — JD round 4 NF-4.
+- [x] Unify ambiguous-gate handling through the FSM EnqueueAsTask effect (currently handled directly in bot.ts; EnqueueAsTask is a no-op stub) — see JD round 2 findings.
+- [x] Re-enter a gate-pending job after restart recovery: a job in mid-GATE at crash time is off-queue and is lost on recovery affirm even though the announcement mentions it. Persist the in-flight job with the pending and re-enqueue it on affirm — see JD round 4 finding NF-3. (Known S1 limitation; only hit by a crash exactly during an open gate.)
+- [x] Add clear() to the makeQueue() test mock in tests/integration/telegram.test.ts (interface drift; tests are excluded from tsconfig so TS does not catch it) — JD round 4 NF-4.
 
 ---
 

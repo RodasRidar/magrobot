@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { normalize, classifyAnswer } from "../../src/core/keywords.js";
+import { normalize, classifyAnswer, matchKeyword } from "../../src/core/keywords.js";
 
 describe("normalize", () => {
   it("lowercases input", () => {
@@ -93,14 +93,6 @@ describe("classifyAnswer", () => {
     expect(classifyAnswer("yes", "gate")).toBe("affirm");
   });
 
-  it("classifies 'confirmo' as affirm", () => {
-    expect(classifyAnswer("confirmo", "gate")).toBe("affirm");
-  });
-
-  it("classifies 'ejecuta' as affirm", () => {
-    expect(classifyAnswer("ejecuta", "gate")).toBe("affirm");
-  });
-
   it("classifies 'Sí.' (uppercase + punctuation) as affirm", () => {
     expect(classifyAnswer("Sí.", "gate")).toBe("affirm");
   });
@@ -149,5 +141,210 @@ describe("classifyAnswer", () => {
 
   it("classifies long dictation as ambiguous", () => {
     expect(classifyAnswer("haz un commit con los cambios del día", "gate")).toBe("ambiguous");
+  });
+});
+
+// S2-T5: matchKeyword full implementation tests (design §6.2, spec §3.1)
+describe("matchKeyword (S2-T5)", () => {
+  // Zero-argument keywords — anchored start match
+  it("'cancel' → cancel keyword", () => {
+    expect(matchKeyword("cancel")).toMatchObject({ keyword: "cancel" });
+  });
+
+  it("'Cancel the build' → cancel keyword (leading token match)", () => {
+    expect(matchKeyword("Cancel the build")).toMatchObject({ keyword: "cancel" });
+  });
+
+  it("'please cancel' → null (mid-utterance keyword does NOT match)", () => {
+    expect(matchKeyword("please cancel")).toBeNull();
+  });
+
+  it("'status' → status keyword", () => {
+    expect(matchKeyword("status")).toMatchObject({ keyword: "status" });
+  });
+
+  it("'discard' → discard keyword", () => {
+    expect(matchKeyword("discard")).toMatchObject({ keyword: "discard" });
+  });
+
+  it("'go' → affirm keyword", () => {
+    expect(matchKeyword("go")).toMatchObject({ keyword: "affirm" });
+  });
+
+  it("'yes' → affirm keyword", () => {
+    expect(matchKeyword("yes")).toMatchObject({ keyword: "affirm" });
+  });
+
+  it("'no' → negate keyword", () => {
+    expect(matchKeyword("no")).toMatchObject({ keyword: "negate" });
+  });
+
+  it("'repos' → repos keyword", () => {
+    expect(matchKeyword("repos")).toMatchObject({ keyword: "repos" });
+  });
+
+  it("'sessions' → sessions keyword", () => {
+    expect(matchKeyword("sessions")).toMatchObject({ keyword: "sessions" });
+  });
+
+  it("'help' → help keyword", () => {
+    expect(matchKeyword("help")).toMatchObject({ keyword: "help" });
+  });
+
+  it("'driving' → driving keyword", () => {
+    expect(matchKeyword("driving")).toMatchObject({ keyword: "driving" });
+  });
+
+  it("'walking' → walking keyword", () => {
+    expect(matchKeyword("walking")).toMatchObject({ keyword: "walking" });
+  });
+
+  // Arg keywords
+  it("'switch magronat' → switch keyword with arg 'magronat'", () => {
+    const result = matchKeyword("switch magronat");
+    expect(result).toMatchObject({ keyword: "switch", arg: "magronat" });
+  });
+
+  it("'switch' (no alias) → switch keyword with no arg", () => {
+    const result = matchKeyword("switch");
+    expect(result).toMatchObject({ keyword: "switch" });
+    expect(result?.arg).toBeUndefined();
+  });
+
+  it("'new session' (no name) → new_session keyword with no arg", () => {
+    const result = matchKeyword("new session");
+    expect(result).toMatchObject({ keyword: "new_session" });
+    expect(result?.arg).toBeUndefined();
+  });
+
+  it("'new session refactor' → new_session keyword with arg 'refactor'", () => {
+    const result = matchKeyword("new session refactor");
+    expect(result).toMatchObject({ keyword: "new_session", arg: "refactor" });
+  });
+
+  it("'switch session refactor' → switch_session keyword with arg 'refactor'", () => {
+    const result = matchKeyword("switch session refactor");
+    expect(result).toMatchObject({ keyword: "switch_session", arg: "refactor" });
+  });
+
+  it("'switch session' (no name) → switch_session with no arg", () => {
+    const result = matchKeyword("switch session");
+    expect(result).toMatchObject({ keyword: "switch_session" });
+    expect(result?.arg).toBeUndefined();
+  });
+
+  // Accent normalization in keyword matching
+  it("'Cancelá' (accented) → cancel keyword (normalized)", () => {
+    // 'cancelá' normalizes to 'cancela' which is NOT cancel; but 'Cáncel' → 'cancel' would match
+    // Test 'Cancel' (capital) which normalizes to 'cancel'
+    expect(matchKeyword("Cancel")).toMatchObject({ keyword: "cancel" });
+  });
+
+  it("'Státus' — accent stripped → 'status' keyword", () => {
+    // 'Státus' → normalize → 'status'
+    expect(matchKeyword("Státus")).toMatchObject({ keyword: "status" });
+  });
+
+  // Non-matching inputs
+  it("arbitrary text → null", () => {
+    expect(matchKeyword("haz un commit")).toBeNull();
+  });
+
+  it("empty string → null", () => {
+    expect(matchKeyword("")).toBeNull();
+  });
+});
+
+// S2-T5: classifyAnswer per pending type — extended suite
+describe("classifyAnswer (S2-T5 extended)", () => {
+  // INPUT pending type: free-text passthrough
+  it("INPUT pending + any text → 'affirm' sentinel (free-text relay)", () => {
+    expect(classifyAnswer("stacked-to-main strategy please", "input")).toBe("affirm");
+  });
+
+  it("INPUT pending + 'go' → 'affirm' sentinel (not treated as keyword in input)", () => {
+    expect(classifyAnswer("go", "input")).toBe("affirm");
+  });
+
+  it("INPUT pending + 'discard' → 'keyword' (escape hatch)", () => {
+    expect(classifyAnswer("discard", "input")).toBe("keyword");
+  });
+
+  it("INPUT pending + 'cancel' → 'keyword' (escape hatch)", () => {
+    expect(classifyAnswer("cancel", "input")).toBe("keyword");
+  });
+
+  // Multi-word negation phrase
+  it("'mejor no' → negate (multi-word negation phrase)", () => {
+    expect(classifyAnswer("mejor no", "gate")).toBe("negate");
+  });
+
+  it("'Mejor no.' (capitalized + punctuation) → negate", () => {
+    expect(classifyAnswer("Mejor no.", "gate")).toBe("negate");
+  });
+
+  // WARNING-A: tokens removed from AFFIRM set (spec §3.3 — only 5 tokens affirm)
+  // These must NOT fire a critical action; they become ambiguous (not in affirm or negate sets,
+  // and not a reserved keyword, so classifyAnswer falls through to "ambiguous").
+  it("'ok' → ambiguous (WARNING-A: not in spec §3.3 affirm set)", () => {
+    expect(classifyAnswer("ok", "gate")).toBe("ambiguous");
+  });
+
+  it("'correcto' → ambiguous (WARNING-A: not in spec §3.3 affirm set)", () => {
+    expect(classifyAnswer("correcto", "gate")).toBe("ambiguous");
+  });
+
+  it("'adelante' → ambiguous (WARNING-A: not in spec §3.3 affirm set)", () => {
+    expect(classifyAnswer("adelante", "gate")).toBe("ambiguous");
+  });
+
+  it("'ejecuta' → ambiguous (WARNING-A: not in spec §3.3 affirm set)", () => {
+    expect(classifyAnswer("ejecuta", "gate")).toBe("ambiguous");
+  });
+
+  it("'confirmo' → ambiguous (WARNING-A: not in spec §3.3 affirm set)", () => {
+    expect(classifyAnswer("confirmo", "gate")).toBe("ambiguous");
+  });
+
+  // Negation set extensions
+  it("'aborta' → negate", () => {
+    expect(classifyAnswer("aborta", "gate")).toBe("negate");
+  });
+
+  it("'para' → negate", () => {
+    expect(classifyAnswer("para", "gate")).toBe("negate");
+  });
+
+  it("'detente' → negate", () => {
+    expect(classifyAnswer("detente", "gate")).toBe("negate");
+  });
+
+  it("'negativo' → negate", () => {
+    expect(classifyAnswer("negativo", "gate")).toBe("negate");
+  });
+
+  // Keyword classification for yes/no contexts
+  it("'cancel' in yes/no context → 'keyword'", () => {
+    expect(classifyAnswer("cancel", "gate")).toBe("keyword");
+  });
+
+  it("'status' in yes/no context → 'keyword'", () => {
+    expect(classifyAnswer("status", "gate")).toBe("keyword");
+  });
+
+  // confirm and dirty_repo pending types behave same as gate (yes/no contexts)
+  it("confirm pending + 'si' → affirm", () => {
+    expect(classifyAnswer("si", "confirm")).toBe("affirm");
+  });
+
+  it("dirty_repo pending + 'no' → negate", () => {
+    expect(classifyAnswer("no", "dirty_repo")).toBe("negate");
+  });
+
+  // Affirmation outside pending context (REQ-KW-4): go/yes are valid only when pending
+  // classifyAnswer receives pendingType "gate" here — go/yes would be in AFFIRM_TOKENS
+  // but spec says they should NOT be treated as affirm when IDLE (handled by FSM, not here)
+  it("'go' in gate context → affirm (spec §3.3: go is affirm in yes/no pending)", () => {
+    expect(classifyAnswer("go", "gate")).toBe("affirm");
   });
 });

@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"d4432e93-ge33-53gc-a063-d7472337f8gh","tools":[]}
+{"type":"assistant","message":{"content":[{"type":"text","text":"I need to ask you something. <needs_in"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"put>¿Qué estrategia de entrega prefieres para este cambio?</needs_input>\n<voice_summary>Tengo una pregunta de diseño.</voice_summary>"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Awaiting input. <voice_summary>Esperando tu respuesta.</voice_summary>","session_id":"d4432e93-ge33-53gc-a063-d7472337f8gh","permission_denials":[]}

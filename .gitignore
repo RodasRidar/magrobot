@@ -5,3 +5,4 @@ dist/
 .DS_Store
 .atl/.skill-registry.cache.json
 tmp/
+*.tsbuildinfo

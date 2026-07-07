@@ -36,6 +36,7 @@ export interface Pending {
   confirmedAction?: string;    // the exact blocked action Claude asked to run
   resumeSessionId?: string;    // session to resume with relaxed allowlist
   allowlist?: string[];        // computed allowlist for the single action
+  taskTranscript?: string;     // original task dictation (WARNING-B: used in ambiguous re-enqueue)
 
   // input-only fields:
   claudeQuestion?: string;     // relayed <needs_input> text

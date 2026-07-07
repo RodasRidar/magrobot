@@ -1,6 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { Readable } from "node:stream";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseStream } from "../../src/adapters/claude/stream-parser.js";
+import { extractBlock } from "../../src/core/parse.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function ndjsonStream(lines: unknown[]): Readable {
   const content = lines.map((l) => JSON.stringify(l)).join("\n") + "\n";
@@ -157,5 +163,133 @@ describe("parseStream", () => {
       .join("");
 
     expect(accumulated).toContain("<needs_confirmation>git push origin dev</needs_confirmation>");
+  });
+});
+
+// S2-T4: Split-tag fixture tests — design §2.3, §10.2
+describe("parseStream + running-buffer split-tag detection (S2-T4)", () => {
+  it("split <needs_confirmation> tag across two chunks — running buffer detects full tag", async () => {
+    // Reproduce the exact split from the fixture
+    const events = await collectEvents(ndjsonStream([
+      INIT_LINE,
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "I need to run <needs_confirm" }] },
+      },
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "ation>git push origin dev</needs_confirmation>" }] },
+      },
+      RESULT_SUCCESS,
+    ]));
+
+    const textEvents = events.filter((e) => e.type === "assistant_text");
+    // Build running buffer as runner does
+    let runningBuffer = "";
+    for (const ev of textEvents) {
+      if (ev.type === "assistant_text") runningBuffer += ev.text;
+    }
+
+    // extractBlock must find the full tag in the accumulated buffer
+    const action = extractBlock(runningBuffer, "needs_confirmation");
+    expect(action).toBe("git push origin dev");
+  });
+
+  it("split <needs_input> tag across two chunks — running buffer detects full tag", async () => {
+    const events = await collectEvents(ndjsonStream([
+      INIT_LINE,
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "I have a question. <needs_in" }] },
+      },
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "put>¿Cuál es la estrategia de entrega?</needs_input>" }] },
+      },
+      RESULT_SUCCESS,
+    ]));
+
+    const textEvents = events.filter((e) => e.type === "assistant_text");
+    let runningBuffer = "";
+    for (const ev of textEvents) {
+      if (ev.type === "assistant_text") runningBuffer += ev.text;
+    }
+
+    const question = extractBlock(runningBuffer, "needs_input");
+    expect(question).toBe("¿Cuál es la estrategia de entrega?");
+  });
+
+  it("reads split-tag-stream.ndjson fixture — accumulated text contains full needs_confirmation block", async () => {
+    const fixturePath = path.join(__dirname, "../fixtures/split-tag-stream.ndjson");
+    const content = fs.readFileSync(fixturePath, "utf-8");
+    const stream = Readable.from([content]);
+    const events = await collectEvents(stream);
+
+    const textEvents = events.filter((e) => e.type === "assistant_text");
+    let runningBuffer = "";
+    for (const ev of textEvents) {
+      if (ev.type === "assistant_text") runningBuffer += ev.text;
+    }
+
+    const action = extractBlock(runningBuffer, "needs_confirmation");
+    expect(action).toBe("git push origin dev");
+  });
+
+  it("reads split-needs-input-stream.ndjson fixture — accumulated text contains full needs_input block", async () => {
+    const fixturePath = path.join(__dirname, "../fixtures/split-needs-input-stream.ndjson");
+    const content = fs.readFileSync(fixturePath, "utf-8");
+    const stream = Readable.from([content]);
+    const events = await collectEvents(stream);
+
+    const textEvents = events.filter((e) => e.type === "assistant_text");
+    let runningBuffer = "";
+    for (const ev of textEvents) {
+      if (ev.type === "assistant_text") runningBuffer += ev.text;
+    }
+
+    const question = extractBlock(runningBuffer, "needs_input");
+    expect(question).not.toBeNull();
+    expect(question).toContain("estrategia");
+  });
+
+  it("tag NOT split — single chunk still detected correctly", async () => {
+    const events = await collectEvents(ndjsonStream([
+      INIT_LINE,
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Run <needs_confirmation>git status</needs_confirmation> now." }] },
+      },
+      RESULT_SUCCESS,
+    ]));
+
+    const textEvents = events.filter((e) => e.type === "assistant_text");
+    let runningBuffer = "";
+    for (const ev of textEvents) {
+      if (ev.type === "assistant_text") runningBuffer += ev.text;
+    }
+
+    const action = extractBlock(runningBuffer, "needs_confirmation");
+    expect(action).toBe("git status");
+  });
+
+  it("partial tag (closing tag never arrives) — extractBlock returns null", async () => {
+    const events = await collectEvents(ndjsonStream([
+      INIT_LINE,
+      {
+        type: "assistant",
+        message: { content: [{ type: "text", text: "I need <needs_confirmation>git push" }] },
+      },
+      RESULT_SUCCESS,
+    ]));
+
+    const textEvents = events.filter((e) => e.type === "assistant_text");
+    let runningBuffer = "";
+    for (const ev of textEvents) {
+      if (ev.type === "assistant_text") runningBuffer += ev.text;
+    }
+
+    // Tag is not closed — should not match
+    const action = extractBlock(runningBuffer, "needs_confirmation");
+    expect(action).toBeNull();
   });
 });

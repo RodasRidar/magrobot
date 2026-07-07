@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"c3321d82-fd22-42fb-9e52-c6361226e7ef","tools":[]}
+{"type":"assistant","message":{"content":[{"type":"text","text":"I need to run <needs_confirm"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"ation>git push origin dev</needs_confirmation>\n<voice_summary>Necesito confirmación para enviar los cambios.</voice_summary>"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Done. <voice_summary>Tarea completada.</voice_summary>","session_id":"c3321d82-fd22-42fb-9e52-c6361226e7ef","permission_denials":[]}
