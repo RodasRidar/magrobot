@@ -124,6 +124,8 @@ function makeQueue(overrides: Partial<QueueProcessor> = {}): QueueProcessor {
       runtimeMs: null,
     })),
     cancelCurrent: vi.fn(),
+    // S2-T0 NF-4: add clear() to the mock so it satisfies the QueueProcessor interface
+    clear: vi.fn(() => { jobs.splice(0); }),
     ...overrides,
   };
 }
@@ -534,6 +536,295 @@ describe("RECOVERY state — button answers", () => {
     await bot.handleUpdate(makeCallbackQueryUpdate(OWNER_CHAT_ID, "discard"));
 
     expect(dispatchAnswer).toHaveBeenCalledWith("negate");
+  });
+});
+
+describe("S2 command handlers", () => {
+  it("/cancel → calls cancelCurrent on queue", async () => {
+    const queue = makeQueue();
+    const { bot } = setupBotWithTransformerMock(BASE_CFG, queue);
+    const update = makeCommandUpdate(OWNER_CHAT_ID, "cancel");
+
+    await bot.handleUpdate(update);
+
+    expect(queue.cancelCurrent).toHaveBeenCalledOnce();
+  });
+
+  it("/driving → cfg.mode set to driving, sends confirmation", async () => {
+    const cfg = { ...BASE_CFG };
+    const queue = makeQueue();
+    const captured: { method: string; payload: Record<string, unknown> }[] = [];
+
+    const bot = createBot({
+      cfg,
+      queue,
+      getFsmCtx: () => ({ state: "IDLE", pending: null }),
+      resolveGateAnswer: vi.fn(),
+      transcribeVoice: vi.fn(async () => null),
+      botInfo: {
+        id: 42, is_bot: true, first_name: "Magrobot", username: "magrobot_test_bot",
+        can_join_groups: true, can_read_all_group_messages: false,
+        supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
+      },
+    });
+    bot.api.config.use(async (prev, method, payload) => {
+      captured.push({ method, payload: payload as Record<string, unknown> });
+      return { ok: true, result: { message_id: 1, chat: { id: OWNER_CHAT_ID, type: "private" }, date: 0, text: "" } } as Parameters<typeof prev>[2];
+    });
+
+    await bot.handleUpdate(makeCommandUpdate(OWNER_CHAT_ID, "driving"));
+
+    expect(cfg.mode).toBe("driving");
+    const messages = captured.filter((c) => c.method === "sendMessage");
+    expect(messages.length).toBeGreaterThan(0);
+    const text = (messages[0]?.payload as { text?: string })?.text ?? "";
+    expect(text.toLowerCase()).toContain("conducción");
+  });
+
+  it("/walking → cfg.mode set to text, sends confirmation", async () => {
+    const cfg = { ...BASE_CFG, mode: "driving" as const };
+    const queue = makeQueue();
+    const captured: { method: string; payload: Record<string, unknown> }[] = [];
+
+    const bot = createBot({
+      cfg,
+      queue,
+      getFsmCtx: () => ({ state: "IDLE", pending: null }),
+      resolveGateAnswer: vi.fn(),
+      transcribeVoice: vi.fn(async () => null),
+      botInfo: {
+        id: 42, is_bot: true, first_name: "Magrobot", username: "magrobot_test_bot",
+        can_join_groups: true, can_read_all_group_messages: false,
+        supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
+      },
+    });
+    bot.api.config.use(async (prev, method, payload) => {
+      captured.push({ method, payload: payload as Record<string, unknown> });
+      return { ok: true, result: { message_id: 1, chat: { id: OWNER_CHAT_ID, type: "private" }, date: 0, text: "" } } as Parameters<typeof prev>[2];
+    });
+
+    await bot.handleUpdate(makeCommandUpdate(OWNER_CHAT_ID, "walking"));
+
+    expect(cfg.mode).toBe("text");
+  });
+
+  it("/new [name] → sets activeSessionName on cfg", async () => {
+    const cfg = { ...BASE_CFG, activeRepo: "myrepo" };
+    const queue = makeQueue();
+    const captured: { method: string; payload: Record<string, unknown> }[] = [];
+
+    const bot = createBot({
+      cfg,
+      queue,
+      getFsmCtx: () => ({ state: "IDLE", pending: null }),
+      resolveGateAnswer: vi.fn(),
+      transcribeVoice: vi.fn(async () => null),
+      botInfo: {
+        id: 42, is_bot: true, first_name: "Magrobot", username: "magrobot_test_bot",
+        can_join_groups: true, can_read_all_group_messages: false,
+        supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
+      },
+    });
+    bot.api.config.use(async (prev, method, payload) => {
+      captured.push({ method, payload: payload as Record<string, unknown> });
+      return { ok: true, result: { message_id: 1, chat: { id: OWNER_CHAT_ID, type: "private" }, date: 0, text: "" } } as Parameters<typeof prev>[2];
+    });
+
+    await bot.handleUpdate(makeCommandUpdate(OWNER_CHAT_ID, "new", "feature-x"));
+
+    expect(cfg.activeSessionName).toBe("feature-x");
+    const messages = captured.filter((c) => c.method === "sendMessage");
+    expect(messages.length).toBeGreaterThan(0);
+    const text = (messages[0]?.payload as { text?: string })?.text ?? "";
+    expect(text).toContain("feature-x");
+  });
+
+  it("/sessions → lists sessions for active repo", async () => {
+    const cfg = { ...BASE_CFG, activeRepo: "myrepo", activeSessionName: "default" };
+    const queue = makeQueue();
+    const captured: { method: string; payload: Record<string, unknown> }[] = [];
+
+    const bot = createBot({
+      cfg,
+      queue,
+      getFsmCtx: () => ({ state: "IDLE", pending: null }),
+      resolveGateAnswer: vi.fn(),
+      transcribeVoice: vi.fn(async () => null),
+      botInfo: {
+        id: 42, is_bot: true, first_name: "Magrobot", username: "magrobot_test_bot",
+        can_join_groups: true, can_read_all_group_messages: false,
+        supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
+      },
+    });
+    bot.api.config.use(async (prev, method, payload) => {
+      captured.push({ method, payload: payload as Record<string, unknown> });
+      return { ok: true, result: { message_id: 1, chat: { id: OWNER_CHAT_ID, type: "private" }, date: 0, text: "" } } as Parameters<typeof prev>[2];
+    });
+
+    await bot.handleUpdate(makeCommandUpdate(OWNER_CHAT_ID, "sessions"));
+
+    const messages = captured.filter((c) => c.method === "sendMessage");
+    expect(messages.length).toBeGreaterThan(0);
+    const text = (messages[0]?.payload as { text?: string })?.text ?? "";
+    expect(text).toContain("myrepo");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// FIX 3: /discard during INPUT must call cancelInputAnswer, not resolveGateAnswer
+// ---------------------------------------------------------------------------
+
+describe("FIX 3 — /discard is state-aware (INPUT path)", () => {
+  const inputCtx: FsmContext = {
+    state: "INPUT",
+    pending: {
+      type: "input",
+      jobId: "job-1",
+      repo: "myrepo",
+      sessionName: "default",
+      prompt: "¿Cuál es la estrategia?",
+      claudeQuestion: "¿Cuál es la estrategia?",
+      resumeSessionId: "sess-input-1",
+      createdAt: "2026-07-06T00:00:00Z",
+    },
+  };
+
+  it("/discard during INPUT calls cancelInputAnswer, not resolveGateAnswer", async () => {
+    const cancelInputAnswer = vi.fn();
+    const resolveGateAnswer = vi.fn();
+    const captured: CapturedCall[] = [];
+
+    const bot = createBot({
+      cfg: BASE_CFG,
+      queue: makeQueue(),
+      getFsmCtx: () => inputCtx,
+      resolveGateAnswer,
+      cancelInputAnswer,
+      transcribeVoice: vi.fn(async () => null),
+      botInfo: {
+        id: 42, is_bot: true, first_name: "Magrobot", username: "magrobot_test_bot",
+        can_join_groups: true, can_read_all_group_messages: false,
+        supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
+      },
+    });
+    bot.api.config.use(async (prev, method, payload) => {
+      captured.push({ method, payload: payload as Record<string, unknown> });
+      return { ok: true, result: { message_id: 1, chat: { id: OWNER_CHAT_ID, type: "private" }, date: 0, text: "" } } as Parameters<typeof prev>[2];
+    });
+
+    await bot.handleUpdate(makeCommandUpdate(OWNER_CHAT_ID, "discard"));
+
+    // cancelInputAnswer must have been called — NOT resolveGateAnswer
+    expect(cancelInputAnswer).toHaveBeenCalledOnce();
+    expect(resolveGateAnswer).not.toHaveBeenCalled();
+    // Bot should reply to acknowledge the cancel
+    const messages = captured.filter((c) => c.method === "sendMessage");
+    expect(messages.length).toBeGreaterThan(0);
+  });
+
+  it("/cancel during INPUT also releases the input waiter (queue does not stay stuck)", async () => {
+    const cancelInputAnswer = vi.fn();
+    const cancelCurrent = vi.fn();
+    const captured: CapturedCall[] = [];
+
+    const queue = makeQueue({ cancelCurrent });
+
+    const bot = createBot({
+      cfg: BASE_CFG,
+      queue,
+      getFsmCtx: () => inputCtx,
+      resolveGateAnswer: vi.fn(),
+      cancelInputAnswer,
+      transcribeVoice: vi.fn(async () => null),
+      botInfo: {
+        id: 42, is_bot: true, first_name: "Magrobot", username: "magrobot_test_bot",
+        can_join_groups: true, can_read_all_group_messages: false,
+        supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
+      },
+    });
+    bot.api.config.use(async (prev, method, payload) => {
+      captured.push({ method, payload: payload as Record<string, unknown> });
+      return { ok: true, result: { message_id: 1, chat: { id: OWNER_CHAT_ID, type: "private" }, date: 0, text: "" } } as Parameters<typeof prev>[2];
+    });
+
+    await bot.handleUpdate(makeCommandUpdate(OWNER_CHAT_ID, "cancel"));
+
+    // Both the process kill AND the input waiter release must fire
+    expect(cancelCurrent).toHaveBeenCalledOnce();
+    expect(cancelInputAnswer).toHaveBeenCalledOnce();
+  });
+
+  it("/discard during CONFIRM still calls resolveGateAnswer (not cancelInputAnswer)", async () => {
+    const confirmCtx: FsmContext = {
+      state: "CONFIRM",
+      pending: {
+        type: "confirm",
+        jobId: "job-1",
+        repo: "myrepo",
+        sessionName: "default",
+        prompt: "¿Confirmás git push?",
+        confirmedAction: "git push",
+        resumeSessionId: "sess-confirm-1",
+        createdAt: "2026-07-06T00:00:00Z",
+      },
+    };
+    const cancelInputAnswer = vi.fn();
+    const resolveGateAnswer = vi.fn();
+
+    const bot = createBot({
+      cfg: BASE_CFG,
+      queue: makeQueue(),
+      getFsmCtx: () => confirmCtx,
+      resolveGateAnswer,
+      cancelInputAnswer,
+      transcribeVoice: vi.fn(async () => null),
+      botInfo: {
+        id: 42, is_bot: true, first_name: "Magrobot", username: "magrobot_test_bot",
+        can_join_groups: true, can_read_all_group_messages: false,
+        supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
+      },
+    });
+    bot.api.config.use(async (_prev, _method, _payload) => {
+      return { ok: true, result: { message_id: 1, chat: { id: OWNER_CHAT_ID, type: "private" }, date: 0, text: "" } } as any; // eslint-disable-line @typescript-eslint/no-explicit-any
+    });
+
+    await bot.handleUpdate(makeCommandUpdate(OWNER_CHAT_ID, "discard"));
+
+    expect(resolveGateAnswer).toHaveBeenCalledWith("negate");
+    expect(cancelInputAnswer).not.toHaveBeenCalled();
+  });
+
+  it("/discard during IDLE sends 'no pending' reply", async () => {
+    const cancelInputAnswer = vi.fn();
+    const resolveGateAnswer = vi.fn();
+    const captured: CapturedCall[] = [];
+
+    const bot = createBot({
+      cfg: BASE_CFG,
+      queue: makeQueue(),
+      getFsmCtx: () => ({ state: "IDLE", pending: null }),
+      resolveGateAnswer,
+      cancelInputAnswer,
+      transcribeVoice: vi.fn(async () => null),
+      botInfo: {
+        id: 42, is_bot: true, first_name: "Magrobot", username: "magrobot_test_bot",
+        can_join_groups: true, can_read_all_group_messages: false,
+        supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
+      },
+    });
+    bot.api.config.use(async (prev, method, payload) => {
+      captured.push({ method, payload: payload as Record<string, unknown> });
+      return { ok: true, result: { message_id: 1, chat: { id: OWNER_CHAT_ID, type: "private" }, date: 0, text: "" } } as Parameters<typeof prev>[2];
+    });
+
+    await bot.handleUpdate(makeCommandUpdate(OWNER_CHAT_ID, "discard"));
+
+    expect(resolveGateAnswer).not.toHaveBeenCalled();
+    expect(cancelInputAnswer).not.toHaveBeenCalled();
+    const messages = captured.filter((c) => c.method === "sendMessage");
+    expect(messages.length).toBeGreaterThan(0);
+    const text = (messages[0]?.payload as { text?: string })?.text ?? "";
+    expect(text.toLowerCase()).toContain("no hay");
   });
 });
 
