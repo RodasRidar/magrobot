@@ -8,11 +8,17 @@ import type { Pending } from "./types.js";
 
 // FSM events
 export type FsmEvent =
-  | { kind: "transcription_ready"; jobId: string }
+  | { kind: "transcription_ready"; jobId: string; transcript: string }
   | { kind: "needs_confirmation"; jobId: string; action: string; resumeSessionId: string }
   | { kind: "needs_input"; jobId: string; question: string; resumeSessionId: string }
   | { kind: "dirty_repo"; jobId: string }
-  | { kind: "recovery_needed" }
+  | {
+      kind: "recovery_needed";
+      /** Number of queued jobs restored from disk (Fix C). */
+      queuedCount: number;
+      /** Text of the task that was pending gate confirmation, if any (Fix C). */
+      pendingPrompt: string | null;
+    }
   | { kind: "answer"; classified: AnswerClass }
   | { kind: "resolved" };
 
@@ -57,7 +63,7 @@ export function transition(ctx: FsmContext, ev: FsmEvent): FsmResult {
           jobId: ev.jobId,
           repo: pending?.repo ?? "",
           sessionName: pending?.sessionName ?? "default",
-          prompt: "Transcripción recibida. ¿Ejecuto esta tarea?",
+          prompt: ev.transcript,
           createdAt: new Date().toISOString(),
         };
         return {
@@ -71,18 +77,37 @@ export function transition(ctx: FsmContext, ev: FsmEvent): FsmResult {
       }
 
       if (ev.kind === "recovery_needed") {
+        // Build a meaningful announcement from the payload (Fix C)
+        let announcementText: string;
+        if (ev.pendingPrompt !== null && ev.queuedCount === 0) {
+          // Only a gate-pending was found, no queued jobs — show only the pending-task sentence
+          announcementText =
+            `Al reiniciar encontré una tarea en espera de confirmación: "${ev.pendingPrompt}". ¿La retomamos?`;
+        } else if (ev.queuedCount === 0 && ev.pendingPrompt === null) {
+          // Edge case: only the FSM pending was set (e.g. GATE mid-flight) but no queued jobs
+          announcementText = "Al reiniciar encontré una tarea pendiente de confirmación. ¿La retomamos?";
+        } else if (ev.pendingPrompt !== null) {
+          announcementText =
+            `Al reiniciar encontré ${ev.queuedCount} tarea${ev.queuedCount !== 1 ? "s" : ""} pendiente${ev.queuedCount !== 1 ? "s" : ""}. ` +
+            `La tarea en espera de confirmación era: "${ev.pendingPrompt}". ¿Las retomamos?`;
+        } else {
+          announcementText =
+            `Al reiniciar encontré ${ev.queuedCount} tarea${ev.queuedCount !== 1 ? "s" : ""} pendiente${ev.queuedCount !== 1 ? "s" : ""}. ¿Las retomamos?`;
+        }
+
         const recoveryPending: Pending = {
           type: "recovery",
           jobId: null,
           repo: "",
           sessionName: "default",
-          prompt: "Hay tareas pendientes de la sesión anterior. ¿Las retomamos?",
+          prompt: announcementText,
           createdAt: new Date().toISOString(),
         };
         return {
           next: { state: "RECOVERY", pending: recoveryPending },
           effects: [
             { effect: "Announce", text: recoveryPending.prompt },
+            { effect: "ShowButtons", labels: ["Execute", "Discard"] },
             { effect: "PersistState" },
           ],
         };

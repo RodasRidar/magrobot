@@ -73,14 +73,9 @@ async function main(): Promise<void> {
       : null,
   };
 
-  // If there were pending jobs on restart → RECOVERY
+  // If there were pending jobs on restart → RECOVERY (dispatched after pendingController exists)
   const needsRecovery =
     initialState.pending !== null || initialState.queue.length > 0;
-
-  if (needsRecovery) {
-    const recoveryResult = transition(fsmCtx, { kind: "recovery_needed" });
-    fsmCtx = recoveryResult.next;
-  }
 
   // 7. Create adapters
   const stt = createStt(cfg);
@@ -96,6 +91,11 @@ async function main(): Promise<void> {
   // We use a simple event-driven approach with a resolve callback.
   let answerResolve: ((answer: "affirm" | "discard") => void) | null = null;
 
+  // queue is declared before pendingController; closures capture it by reference and are
+  // only called after queue is assigned below (Fix B — late-binding pattern).
+  // eslint-disable-next-line prefer-const
+  let queue: ReturnType<typeof createQueueProcessor> = undefined!;
+
   const pendingController = createPendingController({
     cfg,
     stt,
@@ -109,25 +109,89 @@ async function main(): Promise<void> {
       new Promise((resolve) => {
         answerResolve = resolve;
       }),
+    // Recovery NEGATE: wipe in-memory queue so restored jobs don't run (Fix B)
+    onClearQueue: () => { queue.clear(); },
+    // Recovery AFFIRM: FSM is now IDLE — kick advance() so restored jobs start (Fix B)
+    onRequeueJobs: () => {
+      queue.advance().catch((err: unknown) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        logError("[main] Error triggering advance() after recovery AFFIRM", detail);
+      });
+    },
   });
 
-  // 9. Create queue processor
-  const queue = createQueueProcessor({
-    fsmCtx,
+  // 9. Create queue processor — uses live accessor so gate transitions see real current state
+  queue = createQueueProcessor({
+    getFsmCtx: () => fsmCtx,
     onFsmCtxChange: (ctx) => { fsmCtx = ctx; },
     pendingController,
     runner,
     stt,
     store,
+    // Persist queue slice to state file on every mutation (REQ-PERSIST-1)
+    persistQueue: async (jobs) => {
+      await store.update((state) => { state.queue = jobs; });
+    },
   });
 
-  // 10. Wire bot with queue
-  const botInstance = createBot({ cfg, queue });
+  // 9b. Restore persisted jobs into the in-memory queue (Fix B — REQ-PERSIST-1).
+  // advance() is blocked while FSM is in RECOVERY (state !== "IDLE"), so jobs sit
+  // safely until the user answers the recovery prompt.
+  for (const job of initialState.queue) {
+    queue.enqueue(job);
+  }
+  if (initialState.queue.length > 0) {
+    log(`[main] Restored ${initialState.queue.length} job(s) from persisted queue`);
+  }
 
-  // Handle inline button callbacks for GATE (Execute/Discard)
+  /**
+   * Dispatch a classified answer for RECOVERY state.
+   * Owns the transition + executeEffects + fsmCtx update so bot.ts stays pure.
+   */
+  async function dispatchRecoveryAnswer(classified: "affirm" | "negate"): Promise<void> {
+    const currentCtx = fsmCtx;
+    if (currentCtx.state !== "RECOVERY") return;
+    const result = transition(currentCtx, { kind: "answer", classified });
+    fsmCtx = result.next;
+    await pendingController.executeEffects(result.effects);
+  }
+
+  // 10. Wire bot with queue
+  const botInstance = createBot({
+    cfg,
+    queue,
+    getFsmCtx: () => fsmCtx,
+    resolveGateAnswer: (answer) => {
+      if (answerResolve) {
+        answerResolve(answer);
+        answerResolve = null;
+      }
+    },
+    dispatchAnswer: dispatchRecoveryAnswer,
+    transcribeVoice: async (fileId: string) => {
+      const ogaPath = await transport.downloadVoice(fileId);
+      try {
+        return await stt.transcribe(ogaPath);
+      } finally {
+        await fs.rm(path.dirname(ogaPath), { recursive: true, force: true }).catch(() => undefined);
+      }
+    },
+  });
+
+  // Handle inline button callbacks for GATE (Execute/Discard) and RECOVERY
   botInstance.on("callback_query:data", async (ctx) => {
     const data = ctx.callbackQuery.data;
-    if (answerResolve) {
+    const currentState = fsmCtx.state;
+
+    if (currentState === "RECOVERY") {
+      // RECOVERY button answers are dispatched via dispatchRecoveryAnswer
+      if (data === "execute") {
+        await dispatchRecoveryAnswer("affirm");
+      } else if (data === "discard") {
+        await dispatchRecoveryAnswer("negate");
+      }
+    } else if (answerResolve) {
+      // GATE button answers are resolved via the waitForAnswer promise
       if (data === "execute") {
         answerResolve("affirm");
         answerResolve = null;
@@ -139,10 +203,15 @@ async function main(): Promise<void> {
     await ctx.answerCallbackQuery();
   });
 
-  // 11. If recovery needed, run recovery flow
+  // 11. If recovery needed, dispatch exactly once and execute effects (Announce + PersistState)
   if (needsRecovery) {
     log("[main] Recovery mode: announcing pending tasks");
-    const recoveryResult = transition(fsmCtx, { kind: "recovery_needed" });
+    const recoveryResult = transition(fsmCtx, {
+      kind: "recovery_needed",
+      // Pass real context so the FSM builds a meaningful announcement (Fix C)
+      queuedCount: initialState.queue.length,
+      pendingPrompt: initialState.pending?.prompt ?? null,
+    });
     fsmCtx = recoveryResult.next;
     await pendingController.executeEffects(recoveryResult.effects);
   }

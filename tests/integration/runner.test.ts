@@ -137,7 +137,56 @@ describe("ClaudeRunner", () => {
 
     expect(outcome.kind).toBe("error");
     if (outcome.kind === "error") {
-      expect(["spawn", "truncated"]).toContain(outcome.shape);
+      // Non-zero exit code with no result line → spawn (shape A)
+      expect(outcome.shape).toBe("spawn");
+    }
+  });
+
+  it("shape C: zero exit, no result line → truncated error outcome", async () => {
+    const ndjson = makeNdjsonLines([INIT_LINE]); // no result line, exit 0
+    spawnMock.mockReturnValueOnce(makeFakeProc(ndjson, 0) as ReturnType<typeof spawn>);
+
+    const runner = createClaudeRunner(BASE_CFG);
+    const outcome = await runner.run({ ...BASE_OPTS });
+
+    expect(outcome.kind).toBe("error");
+    if (outcome.kind === "error") {
+      // Zero exit but no result line → truncated (shape C)
+      expect(outcome.shape).toBe("truncated");
+    }
+  });
+
+  it("signal-terminated (code=null) → truncated error outcome", async () => {
+    const ndjson = makeNdjsonLines([INIT_LINE]);
+    // makeFakeProc with exitCode=null, signal=SIGKILL
+    const proc = (() => {
+      const stdout = Readable.from([ndjson]);
+      const stderr = Readable.from([""]);
+      const p = {
+        pid: 99999,
+        stdout,
+        stderr,
+        on: vi.fn(),
+        kill: vi.fn(),
+      } as unknown as ChildProcess;
+      let closeHandler: ((code: number | null, signal: NodeJS.Signals | null) => void) | null = null;
+      (p.on as ReturnType<typeof vi.fn>).mockImplementation((event: string, handler: unknown) => {
+        if (event === "close") {
+          closeHandler = handler as typeof closeHandler;
+          setImmediate(() => closeHandler?.(null, "SIGKILL"));
+        }
+        return p;
+      });
+      return p;
+    })();
+    spawnMock.mockReturnValueOnce(proc as ReturnType<typeof spawn>);
+
+    const runner = createClaudeRunner(BASE_CFG);
+    const outcome = await runner.run({ ...BASE_OPTS });
+
+    expect(outcome.kind).toBe("error");
+    if (outcome.kind === "error") {
+      expect(outcome.shape).toBe("truncated");
     }
   });
 
@@ -232,9 +281,11 @@ describe("ClaudeRunner", () => {
     closeHandler?.(null, "SIGTERM");
     stdout.end();
 
-    await runPromise;
+    const result = await runPromise;
 
     expect(killSpy).toHaveBeenCalledWith(-42, "SIGTERM");
+    // Cancel returns benign "cancelled" outcome, not an error
+    expect(result.kind).toBe("cancelled");
     killSpy.mockRestore();
   });
 

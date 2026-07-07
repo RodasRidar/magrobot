@@ -76,6 +76,39 @@ describe("fs-store", () => {
     await fs.unlink(staleTemp);
   });
 
+  it("concurrent update() calls all apply without losing writes", async () => {
+    // Fix 2: N concurrent update() calls that each push to queue must all be present at the end
+    const store = createFsStore(statePath);
+    // Start from an empty queue
+    await store.save(emptyState());
+
+    const N = 20;
+    // Fire all updates concurrently — each appends one item to the queue
+    await Promise.all(
+      Array.from({ length: N }, (_, i) =>
+        store.update((state) => {
+          state.queue.push({
+            id: `job-${i}`,
+            chatId: 1,
+            fileId: `file-${i}`,
+            transcript: null,
+            repo: "r",
+            sessionName: "default",
+            enqueuedAt: new Date().toISOString(),
+          });
+        })
+      )
+    );
+
+    const final = await store.load();
+    expect(final.queue).toHaveLength(N);
+    // Every id must be present (no lost updates)
+    const ids = new Set(final.queue.map((j) => j.id));
+    for (let i = 0; i < N; i++) {
+      expect(ids.has(`job-${i}`)).toBe(true);
+    }
+  });
+
   it("corrupt JSON at statePath triggers backup rename + emptyState return", async () => {
     // Write invalid JSON to the state file
     await fs.writeFile(statePath, "{ this is not json }", "utf-8");

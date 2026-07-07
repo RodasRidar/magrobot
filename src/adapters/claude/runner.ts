@@ -24,6 +24,7 @@ export interface RunOptions {
 
 export type RunOutcome =
   | { kind: "success"; sessionId: string; result: string }
+  | { kind: "cancelled"; sessionId: string | null }
   | { kind: "needs_confirmation"; sessionId: string; action: string }
   | { kind: "needs_input"; sessionId: string; question: string }
   | { kind: "error"; shape: ErrorShape; sessionId: string | null; detail: string };
@@ -239,8 +240,8 @@ async function runOnce(
 
   // Classify outcome
   if (ctx.cancelled) {
-    // User-initiated cancel — not an error
-    return { kind: "error", shape: "truncated", sessionId, detail: "Cancelled by user" };
+    // User-initiated cancel — benign, distinct outcome
+    return { kind: "cancelled", sessionId };
   }
 
   if (resultOutcome) {
@@ -261,12 +262,18 @@ async function runOnce(
 
   // Shape A or C: exited without result line
   const stderr = Buffer.concat(stderrChunks).toString("utf-8").trim();
-  if (signal && signal !== "SIGTERM") {
-    return { kind: "error", shape: "truncated", sessionId, detail: `Signal: ${signal}` };
+  // Signal-terminated (code === null) → truncated (external kill, not a spawn/launch failure)
+  if (code === null) {
+    return { kind: "error", shape: "truncated", sessionId, detail: `Signal: ${signal ?? "unknown"}` };
   }
+  // Non-zero exit code without any init line → spawn failure (shape A)
+  if (code !== 0) {
+    return { kind: "error", shape: "spawn", sessionId, detail: stderr || `Exit code: ${code}` };
+  }
+  // Zero exit but no result line → truncated (shape C)
   return {
     kind: "error",
-    shape: code !== 0 ? "spawn" : "truncated",
+    shape: "truncated",
     sessionId,
     detail: stderr || `Exit code: ${code}`,
   };

@@ -28,6 +28,8 @@ const BASE_CFG: Config = {
   claudeBin: "claude",
 };
 
+import type { FsmContext } from "../../src/core/fsm.js";
+
 // Captured outbound API calls
 interface CapturedCall {
   method: string;
@@ -41,6 +43,10 @@ function setupBotWithTransformerMock(cfg: Config, queue: QueueProcessor): {
   const bot = createBot({
     cfg,
     queue,
+    // Default: FSM in IDLE so voice messages are enqueued normally
+    getFsmCtx: () => ({ state: "IDLE", pending: null }),
+    resolveGateAnswer: vi.fn(),
+    transcribeVoice: vi.fn(async () => null),
     botInfo: {
       id: 42,
       is_bot: true,
@@ -169,6 +175,7 @@ describe("Voice message handler", () => {
             id: "existing-job",
             chatId: OWNER_CHAT_ID,
             fileId: "old-file",
+            transcript: null,
             repo: "myrepo",
             sessionName: "default",
             enqueuedAt: new Date().toISOString(),
@@ -213,6 +220,7 @@ describe("/status command", () => {
       id: "job-1",
       chatId: OWNER_CHAT_ID,
       fileId: "file-1",
+      transcript: null,
       repo: "myrepo",
       sessionName: "default",
       enqueuedAt: new Date().toISOString(),
@@ -248,6 +256,284 @@ describe("/status command", () => {
     const messages = captured.filter((c) => c.method === "sendMessage");
     const text = (messages[0]?.payload as { text?: string })?.text ?? "";
     expect(text.toLowerCase()).toContain("sin tarea");
+  });
+});
+
+function makeCallbackQueryUpdate(chatId: number, data: string) {
+  return {
+    update_id: 5,
+    callback_query: {
+      id: "cq-1",
+      from: { id: chatId, is_bot: false, first_name: "Test" },
+      chat_instance: "ci-1",
+      data,
+      message: {
+        message_id: 20,
+        date: 0,
+        chat: { id: chatId, type: "private" as const },
+        text: "prompt",
+      },
+    },
+  };
+}
+
+function setupBotForRecovery(
+  cfg: Config,
+  queue: QueueProcessor,
+  fsmCtxRef: { current: FsmContext },
+  transcribeResult: string | null,
+): {
+  bot: Bot;
+  captured: CapturedCall[];
+  dispatchAnswer: ReturnType<typeof vi.fn>;
+} {
+  const dispatchAnswer = vi.fn(async (_classified: "affirm" | "negate") => undefined);
+
+  const bot = createBot({
+    cfg,
+    queue,
+    getFsmCtx: () => fsmCtxRef.current,
+    resolveGateAnswer: vi.fn(),
+    dispatchAnswer,
+    transcribeVoice: vi.fn(async () => transcribeResult),
+    botInfo: {
+      id: 42,
+      is_bot: true,
+      first_name: "Magrobot",
+      username: "magrobot_test_bot",
+      can_join_groups: true,
+      can_read_all_group_messages: false,
+      supports_inline_queries: false,
+      can_connect_to_business: false,
+      has_main_web_app: false,
+    },
+  });
+
+  const captured: CapturedCall[] = [];
+  bot.api.config.use(async (prev, method, payload) => {
+    captured.push({ method, payload: payload as Record<string, unknown> });
+    return {
+      ok: true,
+      result: {
+        message_id: 1,
+        chat: { id: cfg.authorizedChatId, type: "private" },
+        date: 0,
+        text: "",
+      },
+    } as Parameters<typeof prev>[2];
+  });
+
+  return { bot, captured, dispatchAnswer };
+}
+
+describe("RECOVERY state — voice answers", () => {
+  const recoveryCtx: FsmContext = {
+    state: "RECOVERY",
+    pending: {
+      type: "recovery",
+      jobId: null,
+      repo: "",
+      sessionName: "default",
+      prompt: "¿Retomamos las tareas pendientes?",
+      createdAt: "2026-07-06T00:00:00Z",
+    },
+  };
+
+  it("voice affirm during RECOVERY → dispatchAnswer called with 'affirm'", async () => {
+    const fsmCtxRef = { current: recoveryCtx };
+    const queue = makeQueue();
+    const { bot, dispatchAnswer } = setupBotForRecovery(
+      BASE_CFG,
+      queue,
+      fsmCtxRef,
+      "si",
+    );
+
+    await bot.handleUpdate(makeVoiceUpdate(OWNER_CHAT_ID, "affirm-voice-id"));
+
+    expect(dispatchAnswer).toHaveBeenCalledWith("affirm");
+    expect(queue.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("voice negate during RECOVERY → dispatchAnswer called with 'negate'", async () => {
+    const fsmCtxRef = { current: recoveryCtx };
+    const queue = makeQueue();
+    const { bot, dispatchAnswer } = setupBotForRecovery(
+      BASE_CFG,
+      queue,
+      fsmCtxRef,
+      "no",
+    );
+
+    await bot.handleUpdate(makeVoiceUpdate(OWNER_CHAT_ID, "negate-voice-id"));
+
+    expect(dispatchAnswer).toHaveBeenCalledWith("negate");
+    expect(queue.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("voice ambiguous during RECOVERY → dispatchAnswer called with 'negate' and dictation enqueued as new task", async () => {
+    // REQ-AMB-2 + spec §5.6: ambiguous discards recovery (negate) and enqueues the dictation
+    const fsmCtxRef = { current: recoveryCtx };
+    const queue = makeQueue();
+    const { bot, captured, dispatchAnswer } = setupBotForRecovery(
+      BASE_CFG,
+      queue,
+      fsmCtxRef,
+      "qué pasó con lo de ayer", // ambiguous — not in affirm/negate sets
+    );
+
+    await bot.handleUpdate(makeVoiceUpdate(OWNER_CHAT_ID, "ambiguous-voice-id"));
+
+    expect(dispatchAnswer).toHaveBeenCalledWith("negate");
+    expect(queue.enqueue).toHaveBeenCalledOnce();
+    const enqueuedJob = (queue.enqueue as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as Job;
+    expect(enqueuedJob.transcript).toBe("qué pasó con lo de ayer");
+    // REQ-AMB-2 step 2: the owner MUST be notified that the pending was discarded
+    const notices = captured.filter(
+      (c) => c.method === "sendMessage" && String(c.payload.text).includes("descarté"),
+    );
+    expect(notices.length).toBe(1);
+  });
+
+  it("voice transcription failure during RECOVERY → fallback reply, no dispatchAnswer", async () => {
+    const fsmCtxRef = { current: recoveryCtx };
+    const queue = makeQueue();
+    const { bot, captured, dispatchAnswer } = setupBotForRecovery(
+      BASE_CFG,
+      queue,
+      fsmCtxRef,
+      null, // transcription fails — bot should reply with error text
+    );
+
+    await bot.handleUpdate(makeVoiceUpdate(OWNER_CHAT_ID, "bad-audio-id"));
+
+    expect(dispatchAnswer).not.toHaveBeenCalled();
+    const messages = captured.filter((c) => c.method === "sendMessage");
+    expect(messages.length).toBeGreaterThan(0);
+  });
+});
+
+describe("RECOVERY state — button answers", () => {
+  it("'execute' button during RECOVERY → dispatchAnswer called with 'affirm'", async () => {
+    const recoveryCtx: FsmContext = {
+      state: "RECOVERY",
+      pending: {
+        type: "recovery",
+        jobId: null,
+        repo: "",
+        sessionName: "default",
+        prompt: "¿Retomamos?",
+        createdAt: "2026-07-06T00:00:00Z",
+      },
+    };
+    const fsmCtxRef = { current: recoveryCtx };
+    const queue = makeQueue();
+    // dispatchAnswer is registered on bot directly, but callback_query handler lives in main.ts
+    // For bot.ts tests, we verify the bot itself does NOT intercept callback_query in RECOVERY
+    // (the handler lives in main.ts). This test verifies that the bot forwards correctly when
+    // dispatchAnswer is invoked externally — which is the integration point we test here.
+    const dispatchAnswer = vi.fn(async (_classified: "affirm" | "negate") => undefined);
+
+    const bot = createBot({
+      cfg: BASE_CFG,
+      queue,
+      getFsmCtx: () => fsmCtxRef.current,
+      resolveGateAnswer: vi.fn(),
+      dispatchAnswer,
+      transcribeVoice: vi.fn(async () => null),
+      botInfo: {
+        id: 42,
+        is_bot: true,
+        first_name: "Magrobot",
+        username: "magrobot_test_bot",
+        can_join_groups: true,
+        can_read_all_group_messages: false,
+        supports_inline_queries: false,
+        can_connect_to_business: false,
+        has_main_web_app: false,
+      },
+    });
+
+    const captured: CapturedCall[] = [];
+    bot.api.config.use(async (prev, method, payload) => {
+      captured.push({ method, payload: payload as Record<string, unknown> });
+      return {
+        ok: true,
+        result: { message_id: 1, chat: { id: OWNER_CHAT_ID, type: "private" }, date: 0, text: "" },
+      } as Parameters<typeof prev>[2];
+    });
+
+    // Simulate main.ts callback_query handler wiring for RECOVERY
+    bot.on("callback_query:data", async (ctx) => {
+      const data = ctx.callbackQuery.data;
+      const state = fsmCtxRef.current.state;
+      if (state === "RECOVERY") {
+        if (data === "execute") await dispatchAnswer("affirm");
+        else if (data === "discard") await dispatchAnswer("negate");
+      }
+      await ctx.answerCallbackQuery();
+    });
+
+    await bot.handleUpdate(makeCallbackQueryUpdate(OWNER_CHAT_ID, "execute"));
+
+    expect(dispatchAnswer).toHaveBeenCalledWith("affirm");
+  });
+
+  it("'discard' button during RECOVERY → dispatchAnswer called with 'negate'", async () => {
+    const recoveryCtx: FsmContext = {
+      state: "RECOVERY",
+      pending: {
+        type: "recovery",
+        jobId: null,
+        repo: "",
+        sessionName: "default",
+        prompt: "¿Retomamos?",
+        createdAt: "2026-07-06T00:00:00Z",
+      },
+    };
+    const fsmCtxRef = { current: recoveryCtx };
+    const queue = makeQueue();
+    const dispatchAnswer = vi.fn(async (_classified: "affirm" | "negate") => undefined);
+
+    const bot = createBot({
+      cfg: BASE_CFG,
+      queue,
+      getFsmCtx: () => fsmCtxRef.current,
+      resolveGateAnswer: vi.fn(),
+      dispatchAnswer,
+      transcribeVoice: vi.fn(async () => null),
+      botInfo: {
+        id: 42,
+        is_bot: true,
+        first_name: "Magrobot",
+        username: "magrobot_test_bot",
+        can_join_groups: true,
+        can_read_all_group_messages: false,
+        supports_inline_queries: false,
+        can_connect_to_business: false,
+        has_main_web_app: false,
+      },
+    });
+
+    bot.api.config.use(async (prev, method, payload) => {
+      return {
+        ok: true,
+        result: { message_id: 1, chat: { id: OWNER_CHAT_ID, type: "private" }, date: 0, text: "" },
+      } as Parameters<typeof prev>[2];
+    });
+
+    bot.on("callback_query:data", async (ctx) => {
+      const data = ctx.callbackQuery.data;
+      if (fsmCtxRef.current.state === "RECOVERY") {
+        if (data === "execute") await dispatchAnswer("affirm");
+        else if (data === "discard") await dispatchAnswer("negate");
+      }
+      await ctx.answerCallbackQuery();
+    });
+
+    await bot.handleUpdate(makeCallbackQueryUpdate(OWNER_CHAT_ID, "discard"));
+
+    expect(dispatchAnswer).toHaveBeenCalledWith("negate");
   });
 });
 

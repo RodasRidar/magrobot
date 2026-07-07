@@ -52,13 +52,37 @@ export function matchKeyword(_utteranceStart: string): KeywordMatch | null {
   return null;
 }
 
+// Exact normalized tokens that count as affirmation
+const AFFIRM_TOKENS = new Set(["si", "dale", "procede", "go", "yes", "confirmo", "ejecuta"]);
+
+// Exact normalized tokens that count as negation
+const NEGATE_TOKENS = new Set(["no", "descarta", "discard", "cancela"]);
+
 /**
- * S1 stub — full implementation in S2.
- * Classifies a normalized answer text in the context of an active pending state.
+ * Conservative answer classifier.
+ * Affirms ONLY for exact accent-normalized tokens in the affirm set.
+ * Negates for exact tokens in the negate set.
+ * Everything else → "ambiguous".
+ *
+ * Accepts the full normalized utterance; classifies by matching any single token.
  */
 export function classifyAnswer(
-  _text: string,
+  text: string,
   _pendingType: PendingType
 ): AnswerClass {
-  return "affirm";
+  const normalized = normalize(text);
+  const tokens = normalized.split(" ").filter((t) => t.length > 0);
+
+  // Single-token exact match takes priority
+  if (tokens.length === 1) {
+    if (AFFIRM_TOKENS.has(tokens[0]!)) return "affirm";
+    if (NEGATE_TOKENS.has(tokens[0]!)) return "negate";
+    return "ambiguous";
+  }
+
+  // Multi-token: conservative — ALL tokens must belong to the same set
+  // ("si procede" → affirm; "no se que hacer" → ambiguous, not negate)
+  if (tokens.length > 0 && tokens.every((t) => AFFIRM_TOKENS.has(t))) return "affirm";
+  if (tokens.length > 0 && tokens.every((t) => NEGATE_TOKENS.has(t))) return "negate";
+  return "ambiguous";
 }

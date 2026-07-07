@@ -11,12 +11,14 @@ describe("FSM: IDLE state", () => {
     const result = transition(IDLE_CTX, {
       kind: "transcription_ready",
       jobId: "job-1",
+      transcript: "Haz un commit con los cambios",
     });
 
     expect(result.next.state).toBe("GATE");
     expect(result.next.pending).not.toBeNull();
     expect(result.next.pending?.type).toBe("gate");
     expect(result.next.pending?.jobId).toBe("job-1");
+    expect(result.next.pending?.prompt).toBe("Haz un commit con los cambios");
 
     const effectTypes = result.effects.map((e) => e.effect);
     expect(effectTypes).toContain("Speak");
@@ -25,12 +27,82 @@ describe("FSM: IDLE state", () => {
   });
 
   it("IDLE + recovery_needed → RECOVERY with Announce, PersistState effects", () => {
-    const result = transition(IDLE_CTX, { kind: "recovery_needed" });
+    const result = transition(IDLE_CTX, {
+      kind: "recovery_needed",
+      queuedCount: 2,
+      pendingPrompt: null,
+    });
 
     expect(result.next.state).toBe("RECOVERY");
     expect(result.next.pending?.type).toBe("recovery");
 
     const effectTypes = result.effects.map((e) => e.effect);
+    expect(effectTypes).toContain("Announce");
+    expect(effectTypes).toContain("PersistState");
+  });
+
+  it("IDLE + recovery_needed with pendingPrompt → Announce includes task text", () => {
+    const result = transition(IDLE_CTX, {
+      kind: "recovery_needed",
+      queuedCount: 1,
+      pendingPrompt: "Hace un commit con los cambios",
+    });
+
+    expect(result.next.state).toBe("RECOVERY");
+    const announce = result.effects.find((e) => e.effect === "Announce") as Extract<
+      import("../../src/core/fsm.js").FsmEffect,
+      { effect: "Announce" }
+    >;
+    expect(announce).toBeDefined();
+    expect(announce.text).toContain("Hace un commit con los cambios");
+    expect(announce.text).toContain("1 tarea pendiente");
+  });
+
+  it("IDLE + recovery_needed with 0 queued and null pendingPrompt → uses fallback announcement", () => {
+    const result = transition(IDLE_CTX, {
+      kind: "recovery_needed",
+      queuedCount: 0,
+      pendingPrompt: null,
+    });
+
+    const announce = result.effects.find((e) => e.effect === "Announce") as Extract<
+      import("../../src/core/fsm.js").FsmEffect,
+      { effect: "Announce" }
+    >;
+    expect(announce).toBeDefined();
+    expect(announce.text.length).toBeGreaterThan(10);
+  });
+
+  it("IDLE + recovery_needed with pendingPrompt and 0 queued → does NOT mention '0 tareas', shows only pending-task sentence", () => {
+    // Fix 3: when pendingPrompt != null and queuedCount === 0, announcement must NOT say "0 tareas pendientes"
+    const result = transition(IDLE_CTX, {
+      kind: "recovery_needed",
+      queuedCount: 0,
+      pendingPrompt: "Hace un commit con los cambios",
+    });
+
+    expect(result.next.state).toBe("RECOVERY");
+    const announce = result.effects.find((e) => e.effect === "Announce") as Extract<
+      import("../../src/core/fsm.js").FsmEffect,
+      { effect: "Announce" }
+    >;
+    expect(announce).toBeDefined();
+    // Must contain the pending prompt text
+    expect(announce.text).toContain("Hace un commit con los cambios");
+    // Must NOT say "0 tareas" or "0 tarea"
+    expect(announce.text).not.toMatch(/0 tarea/);
+  });
+
+  it("IDLE + recovery_needed → effects include ShowButtons (Fix 1a)", () => {
+    const result = transition(IDLE_CTX, {
+      kind: "recovery_needed",
+      queuedCount: 2,
+      pendingPrompt: null,
+    });
+
+    expect(result.next.state).toBe("RECOVERY");
+    const effectTypes = result.effects.map((e) => e.effect);
+    expect(effectTypes).toContain("ShowButtons");
     expect(effectTypes).toContain("Announce");
     expect(effectTypes).toContain("PersistState");
   });
@@ -175,7 +247,7 @@ describe("FSM: RECOVERY state", () => {
 
 describe("FSM: PersistState emitted on every pending enter/exit", () => {
   it("IDLE→GATE emits PersistState", () => {
-    const result = transition(IDLE_CTX, { kind: "transcription_ready", jobId: "j1" });
+    const result = transition(IDLE_CTX, { kind: "transcription_ready", jobId: "j1", transcript: "Tarea de prueba" });
     expect(result.effects.some((e) => e.effect === "PersistState")).toBe(true);
   });
 
@@ -198,7 +270,11 @@ describe("FSM: PersistState emitted on every pending enter/exit", () => {
   });
 
   it("IDLE→RECOVERY emits PersistState", () => {
-    const result = transition(IDLE_CTX, { kind: "recovery_needed" });
+    const result = transition(IDLE_CTX, {
+      kind: "recovery_needed",
+      queuedCount: 0,
+      pendingPrompt: null,
+    });
     expect(result.effects.some((e) => e.effect === "PersistState")).toBe(true);
   });
 });

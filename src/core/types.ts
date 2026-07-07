@@ -19,6 +19,7 @@ export interface Job {
   id: string;           // uuid
   chatId: number;
   fileId: string;       // telegram voice file_id (downloaded at run time)
+  transcript: string | null; // STT transcription; null until transcription completes
   repo: string;         // repo alias captured at ENQUEUE time
   sessionName: string;  // named session captured at enqueue time (default "default")
   enqueuedAt: string;   // ISO timestamp

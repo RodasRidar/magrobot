@@ -1,25 +1,38 @@
 // grammY Bot wiring, auth guard, and S1 command handlers for Magrobot
 // Design §1.3, §8
 
-import { Bot, type Context } from "grammy";
+import { Bot } from "grammy";
 import type { UserFromGetMe } from "grammy/types";
 import type { Config } from "../../app/config.js";
 import type { QueueProcessor } from "../../app/queue-processor.js";
 import type { Job } from "../../core/types.js";
+import type { FsmContext } from "../../core/fsm.js";
+import { classifyAnswer, normalize } from "../../core/keywords.js";
 
-// Inline keyboard labels for GATE flow
-export const BUTTON_EXECUTE = "Execute";
-export const BUTTON_DISCARD = "Discard";
+// Inline keyboard callback_data values for GATE flow (must match transport.sendGateButtons)
+export const BUTTON_EXECUTE = "execute";
+export const BUTTON_DISCARD = "discard";
 
 export interface BotDeps {
   cfg: Config;
   queue: QueueProcessor;
+  /** Live FSM context accessor — used to route voice answers when GATE or RECOVERY is pending */
+  getFsmCtx: () => FsmContext;
+  /** Resolve a pending gate answer; null when no gate is waiting */
+  resolveGateAnswer: ((answer: "affirm" | "discard") => void) | (() => null);
+  /**
+   * Dispatch a classified answer for RECOVERY state.
+   * Provided by main.ts — owns the transition + executeEffects + ctx-update logic.
+   */
+  dispatchAnswer?: (classified: "affirm" | "negate") => Promise<void>;
+  /** STT transcription function for voice answers during GATE or RECOVERY */
+  transcribeVoice: (fileId: string) => Promise<string | null>;
   // Pre-resolved bot identity; skips the getMe network call (used by offline tests)
   botInfo?: UserFromGetMe;
 }
 
 export function createBot(deps: BotDeps): Bot {
-  const { cfg, queue } = deps;
+  const { cfg, queue, getFsmCtx, resolveGateAnswer, dispatchAnswer, transcribeVoice } = deps;
   const bot = new Bot(cfg.botToken, deps.botInfo ? { botInfo: deps.botInfo } : undefined);
 
   // Auth guard: non-owner → silently drop (no log of content, per design)
@@ -32,16 +45,93 @@ export function createBot(deps: BotDeps): Bot {
     await next();
   });
 
-  // Voice message handler: enqueue job, notify if queue non-empty
+  // Voice message handler: route to gate resolver while GATE is pending, else enqueue
   bot.on("message:voice", async (ctx) => {
     const voice = ctx.message.voice;
     const chatId = ctx.chat.id;
+    const fsmState = getFsmCtx().state;
 
-    // Build the job
+    if (fsmState === "GATE") {
+      // Voice received during GATE — transcribe and classify as gate answer
+      const transcript = await transcribeVoice(voice.file_id).catch(() => null);
+      if (!transcript) {
+        await ctx.reply("No pude entender el audio. Usa los botones para responder.");
+        return;
+      }
+
+      const classification = classifyAnswer(normalize(transcript), "gate");
+
+      if (classification === "ambiguous") {
+        // Per spec decision 20: discard pending gate, enqueue dictation as new task
+        resolveGateAnswer("discard");
+        await ctx.reply("No entendí la respuesta. La dictación queda como nueva tarea.");
+        const newJob: Job = {
+          id: crypto.randomUUID(),
+          chatId,
+          fileId: voice.file_id,
+          transcript,
+          repo: cfg.activeRepo ?? Object.keys(cfg.repos)[0] ?? "",
+          sessionName: "default",
+          enqueuedAt: new Date().toISOString(),
+        };
+        queue.enqueue(newJob);
+        queue.advance().catch(() => undefined);
+        return;
+      }
+
+      if (classification === "affirm") {
+        resolveGateAnswer("affirm");
+      } else {
+        // negate or keyword → discard
+        resolveGateAnswer("discard");
+      }
+      return;
+    }
+
+    if (fsmState === "RECOVERY") {
+      // Voice received during RECOVERY — transcribe and classify as recovery answer
+      const transcript = await transcribeVoice(voice.file_id).catch(() => null);
+      if (!transcript) {
+        await ctx.reply("No pude entender el audio. Usa los botones para responder.");
+        return;
+      }
+
+      const classification = classifyAnswer(normalize(transcript), "recovery");
+
+      if (classification === "affirm") {
+        // Dispatch RECOVERY affirm — main.ts executes RequeueJobs effects
+        await dispatchAnswer?.("affirm");
+      } else if (classification === "negate") {
+        // Dispatch RECOVERY negate — main.ts executes ClearQueue effects
+        await dispatchAnswer?.("negate");
+      } else {
+        // ambiguous: per REQ-AMB-2 and spec §5.6, discard the recovery pending (negate),
+        // notify the owner, and enqueue the dictation as a new task so it enters GATE
+        await ctx.reply(
+          "No entendí la respuesta, así que descarté la recuperación. Tu dictado queda como nueva tarea."
+        );
+        await dispatchAnswer?.("negate");
+        const newJob: Job = {
+          id: crypto.randomUUID(),
+          chatId,
+          fileId: voice.file_id,
+          transcript,
+          repo: cfg.activeRepo ?? Object.keys(cfg.repos)[0] ?? "",
+          sessionName: "default",
+          enqueuedAt: new Date().toISOString(),
+        };
+        queue.enqueue(newJob);
+        queue.advance().catch(() => undefined);
+      }
+      return;
+    }
+
+    // Normal case: enqueue as new job
     const job: Job = {
       id: crypto.randomUUID(),
       chatId,
       fileId: voice.file_id,
+      transcript: null,
       repo: cfg.activeRepo ?? Object.keys(cfg.repos)[0] ?? "",
       sessionName: "default",
       enqueuedAt: new Date().toISOString(),
@@ -89,7 +179,7 @@ export function createBot(deps: BotDeps): Bot {
     }
     if (!cfg.repos[alias]) {
       await ctx.reply(
-        `Repositorio "${alias}" no encontrado. Usá /repos para ver la lista.`
+        `Repositorio "${alias}" no encontrado. Usa /repos para ver la lista.`
       );
       return;
     }

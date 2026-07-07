@@ -2,9 +2,10 @@
 // Receives FsmResult.effects and executes them via injected adapters
 // Design §4.5
 
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type { Job } from "../core/types.js";
 import type { FsmEffect, FsmContext } from "../core/fsm.js";
-import { transition } from "../core/fsm.js";
 import type { Stt } from "../adapters/stt/transcribe.js";
 import type { Tts } from "../adapters/tts/speak.js";
 import type { Transport } from "../adapters/telegram/transport.js";
@@ -39,27 +40,44 @@ export interface PendingControllerDeps {
   onFsmCtxChange: (ctx: FsmContext) => void;
   // For gate: wait for the next answer voice/command
   waitForAnswer: (job: Job) => Promise<"affirm" | "discard">;
+  /** Called on ClearQueue effect to also wipe the in-memory queue (Fix B). */
+  onClearQueue?: () => void;
+  /** Called on RequeueJobs effect (recovery AFFIRM) to trigger advance() after FSM→IDLE (Fix B). */
+  onRequeueJobs?: () => void;
 }
 
 export function createPendingController(deps: PendingControllerDeps): PendingController {
-  const { cfg, stt, tts, transport, runner, store, getFsmCtx, onFsmCtxChange, waitForAnswer } = deps;
+  const { cfg, stt, tts, transport, runner, store, getFsmCtx, waitForAnswer, onClearQueue, onRequeueJobs } = deps;
 
   async function speakAndSend(text: string): Promise<void> {
+    let oggPath: string | null = null;
     try {
-      const oggPath = await tts.synthesize(text);
+      oggPath = await tts.synthesize(text);
       await transport.sendVoice(cfg.authorizedChatId, oggPath);
     } catch (err: unknown) {
       const detail = err instanceof Error ? err.message : String(err);
       logError("[pending] TTS/send failed", detail);
       // Fall back to text only
       await transport.sendText(cfg.authorizedChatId, text).catch(() => undefined);
+    } finally {
+      // Remove TTS temp dir after sendVoice completes (fix 8: TTS temp dir leak)
+      if (oggPath) {
+        const ttsDir = path.dirname(oggPath);
+        await fs.rm(ttsDir, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
   }
 
   return {
     async runTranscription(job: Job): Promise<string | null> {
       const ogaPath = await transport.downloadVoice(job.fileId);
-      return stt.transcribe(ogaPath);
+      try {
+        return await stt.transcribe(ogaPath);
+      } finally {
+        // Remove the dl-* temp directory created by downloadVoice (fix 7: OGA download leak)
+        const dlDir = path.dirname(ogaPath);
+        await fs.rm(dlDir, { recursive: true, force: true }).catch(() => undefined);
+      }
     },
 
     async runGate(
@@ -70,17 +88,13 @@ export function createPendingController(deps: PendingControllerDeps): PendingCon
       // Execute gate effects (Speak transcription, ShowButtons, PersistState)
       for (const fx of effects) {
         if (fx.effect === "Speak") {
-          await speakAndSend(`${transcription}\n\n${fx.text}`);
+          await speakAndSend(transcription);
         } else if (fx.effect === "ShowButtons") {
-          await transport.sendText(
-            cfg.authorizedChatId,
-            "Respuesta de voz: «ejecuta» o «descarta»"
-          );
+          // Send inline keyboard with transcription text so user sees what they said
+          await transport.sendGateButtons(cfg.authorizedChatId, transcription);
         } else if (fx.effect === "PersistState") {
           const ctx = getFsmCtx();
-          const state = await store.load();
-          state.pending = ctx.pending;
-          await store.save(state);
+          await store.update((state) => { state.pending = ctx.pending; });
         }
       }
 
@@ -102,27 +116,27 @@ export function createPendingController(deps: PendingControllerDeps): PendingCon
             break;
           case "PersistState": {
             const ctx = getFsmCtx();
-            const state = await store.load();
-            state.pending = ctx.pending;
-            await store.save(state);
+            await store.update((state) => { state.pending = ctx.pending; });
             break;
           }
-          case "ShowButtons":
-            await transport.sendText(
-              cfg.authorizedChatId,
-              "Respuesta de voz: «ejecuta» o «descarta»"
-            );
+          case "ShowButtons": {
+            const ctx = getFsmCtx();
+            const transcriptText = ctx.pending?.prompt ?? "";
+            await transport.sendGateButtons(cfg.authorizedChatId, transcriptText);
             break;
+          }
           case "ClearQueue": {
-            const state = await store.load();
-            state.queue = [];
-            state.pending = null;
-            await store.save(state);
+            // Clear disk state (serialized through the write chain)
+            await store.update((state) => { state.queue = []; state.pending = null; });
+            // Also wipe the in-memory queue so restored jobs don't run (Fix B)
+            if (onClearQueue) onClearQueue();
             break;
           }
           case "RequeueJobs": {
-            // Jobs remain in queue — advance will pick them up
-            log("[pending] Requeuing jobs from recovery");
+            // Jobs are already in the in-memory queue (enqueued in main.ts startup).
+            // Trigger advance() now that the FSM has transitioned to IDLE (Fix B).
+            log("[pending] Requeuing jobs from recovery — triggering advance()");
+            if (onRequeueJobs) onRequeueJobs();
             break;
           }
           case "DropJob":
@@ -152,8 +166,12 @@ export function createPendingController(deps: PendingControllerDeps): PendingCon
       const session = repoState?.sessions[job.sessionName] ?? null;
       const resumeSessionId = session?.sessionId ?? null;
 
+      if (!job.transcript) {
+        throw new Error(`Job ${job.id} has no transcript — cannot run Claude task`);
+      }
+
       const outcome = await runner.run({
-        prompt: `Ejecutá la siguiente tarea de voz:\n\n${job.fileId}`,
+        prompt: job.transcript,
         cwd: repoPath,
         resumeSessionId,
         disallowedTools: cfg.disallowedTools,
@@ -182,27 +200,35 @@ export function createPendingController(deps: PendingControllerDeps): PendingCon
         },
       });
 
-      if (outcome.kind === "success") {
-        // Persist new sessionId
-        const freshState = await store.load();
-        if (!freshState.repos[job.repo]) {
-          freshState.repos[job.repo] = {
-            path: repoPath,
-            sessions: { default: { sessionId: null, startedAt: null } },
-          };
-        }
-        const repoStateObj = freshState.repos[job.repo]!;
-        if (!repoStateObj.sessions[job.sessionName]) {
-          repoStateObj.sessions[job.sessionName] = { sessionId: null, startedAt: null };
-        }
-        repoStateObj.sessions[job.sessionName]!.sessionId = outcome.sessionId;
-        repoStateObj.sessions[job.sessionName]!.startedAt = new Date().toISOString();
-        await store.save(freshState);
+      if (outcome.kind === "cancelled") {
+        log(`[queue] Job ${job.id} cancelled by user`);
+        await transport.sendText(job.chatId, "Tarea cancelada.").catch(() => undefined);
+        return;
+      }
 
-        // Extract voice_summary or truncate
-        const voiceText =
-          extractBlock(outcome.result, "voice_summary") ??
-          truncate(outcome.result, N_VOICE);
+      if (outcome.kind === "success") {
+        // Persist new sessionId (serialized through the write chain)
+        await store.update((freshState) => {
+          if (!freshState.repos[job.repo]) {
+            freshState.repos[job.repo] = {
+              path: repoPath,
+              sessions: { default: { sessionId: null, startedAt: null } },
+            };
+          }
+          const repoStateObj = freshState.repos[job.repo]!;
+          if (!repoStateObj.sessions[job.sessionName]) {
+            repoStateObj.sessions[job.sessionName] = { sessionId: null, startedAt: null };
+          }
+          repoStateObj.sessions[job.sessionName]!.sessionId = outcome.sessionId;
+          repoStateObj.sessions[job.sessionName]!.startedAt = new Date().toISOString();
+        });
+
+        // Extract voice_summary or truncate (REQ-VS-3: warn when falling back)
+        const voiceSummaryBlock = extractBlock(outcome.result, "voice_summary");
+        if (!voiceSummaryBlock) {
+          log("[pending] WARNING: no <voice_summary> block in Claude output — using truncation fallback");
+        }
+        const voiceText = voiceSummaryBlock ?? truncate(outcome.result, N_VOICE);
 
         const textDetail = truncate(outcome.result, N_TEXT);
 
