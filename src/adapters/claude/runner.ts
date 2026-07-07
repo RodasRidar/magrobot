@@ -1,11 +1,10 @@
-// Claude CLI runner — S1 subset: success + 4 error shapes, no confirmation handling
-// Full confirmation/audit/resume extensions are S2.
-// Design §2.1–2.5, §2.8, §2.9
+// Claude CLI runner — S1 + S2: success + 4 error shapes + confirmation/audit/allowlist
+// Design §2.1–2.5, §2.7, §2.8, §2.9, §3.3
 
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { PassThrough } from "node:stream";
 import { parseStream } from "./stream-parser.js";
+import { extractBlock } from "../../core/parse.js";
 import type { AuditEvent, ErrorShape } from "../../core/types.js";
 import type { Config } from "../../app/config.js";
 
@@ -14,12 +13,16 @@ export interface RunOptions {
   cwd: string;                    // repo path
   resumeSessionId: string | null;
   disallowedTools: string[];      // normal run blocklist
-  allowedTools?: string[];        // relaxed single-action allowlist (S2)
+  allowedTools?: string[];        // relaxed single-action allowlist (S2, §3.3)
   appendSystemPrompt: string;     // §7
   onHeartbeat: () => void;        // fired ~every heartbeatMs while running
-  onNeedsConfirmation: (action: string, sessionId: string) => void;  // S2 stub
-  onNeedsInput: (question: string, sessionId: string) => void;       // S2 stub
+  onNeedsConfirmation: (action: string, sessionId: string) => void;
+  onNeedsInput: (question: string, sessionId: string) => void;
   onAudit: (event: AuditEvent) => void;
+  /** During a relaxed-resume run: the single confirmed action for audit comparison */
+  confirmedAction?: string;
+  /** Transport sendText for text alerts (S2-T7 audit) */
+  sendTextAlert?: (text: string) => void;
 }
 
 export type RunOutcome =
@@ -129,9 +132,19 @@ async function runOnce(
 
   let sessionId: string | null = null;
   const stderrChunks: Buffer[] = [];
-  const textBuffer: string[] = [];
+  // Running buffer: accumulates all assistant text for mid-stream block scanning (S2-T7)
+  let runningTextBuffer = "";
+  // Track if we've already fired confirmation/input so we don't fire twice
+  let confirmedFired = false;
+  let inputFired = false;
+  // The detected action/question from mid-stream scan
+  let detectedConfirmation: string | null = null;
+  let detectedInput: string | null = null;
   let hadInitLine = false;
   let resultOutcome: RunOutcome | null = null;
+
+  // Whether this is a relaxed-resume run (allowedTools is set)
+  const isRelaxedResume = !!(opts.allowedTools && opts.allowedTools.length > 0);
 
   // Collect stderr
   if (proc.stderr) {
@@ -160,8 +173,6 @@ async function runOnce(
     return { kind: "error", shape: "empty", sessionId: null, detail: "No stdout stream" };
   }
 
-  // We need to consume the stream while also waiting for process exit
-  // Use a PassThrough to buffer the stream events
   const streamPromise = (async (): Promise<void> => {
     try {
       for await (const event of parseStream(stdoutStream)) {
@@ -171,28 +182,86 @@ async function runOnce(
             sessionId = event.sessionId;
             break;
 
-          case "assistant_text":
-            textBuffer.push(event.text);
-            // S2: mid-stream confirmation/input detection would happen here
-            break;
+          case "assistant_text": {
+            // Append to running buffer for split-tag detection (S2-T7, design §2.3)
+            runningTextBuffer += event.text;
 
-          case "tool_use":
+            // Scan running buffer for <needs_confirmation> (security-first)
+            if (!confirmedFired) {
+              const action = extractBlock(runningTextBuffer, "needs_confirmation");
+              if (action !== null) {
+                confirmedFired = true;
+                detectedConfirmation = action.trim();
+                opts.onNeedsConfirmation(detectedConfirmation, sessionId ?? "");
+              }
+            }
+
+            // Scan for <needs_input> (only if no confirmation already found)
+            if (!confirmedFired && !inputFired) {
+              const question = extractBlock(runningTextBuffer, "needs_input");
+              if (question !== null) {
+                inputFired = true;
+                detectedInput = question.trim();
+                opts.onNeedsInput(detectedInput, sessionId ?? "");
+              }
+            }
+            break;
+          }
+
+          case "tool_use": {
+            // Log every tool_use for audit (design §2.7)
             opts.onAudit({
               kind: "tool_use",
               name: event.name,
               input: event.input,
             });
+
+            // During a relaxed-resume run: compare against confirmed action (S2-T7, CRITICAL-3).
+            // Defense-in-depth: alert unless the command is EXACTLY the confirmed action
+            // (trimmed). A prefix-only match lets shell-chaining attacks like
+            // "git push origin dev && rm -rf /" pass silently — we treat those as scope
+            // violations regardless of the --allowedTools allowlist.
+            if (isRelaxedResume && opts.confirmedAction) {
+              const toolInput = event.input as Record<string, unknown> | null;
+              const command = typeof toolInput?.["command"] === "string"
+                ? toolInput["command"].trim()
+                : "";
+              if (command !== opts.confirmedAction.trim()) {
+                const alert =
+                  `Atención: se ejecutó más de la acción confirmada. ` +
+                  `Confirmada: "${opts.confirmedAction}" — Ejecutada: "${event.name}(${command})"`;
+                opts.sendTextAlert?.(alert);
+              }
+            }
             break;
+          }
 
           case "result": {
             // Result line wins for sessionId
             if (event.sessionId) sessionId = event.sessionId;
 
+            // Audit permission_denials (design §2.7)
             if (event.permissionDenials.length > 0) {
               opts.onAudit({
                 kind: "permission_denial",
                 detail: JSON.stringify(event.permissionDenials),
               });
+
+              // During relaxed resume: if the CONFIRMED action was denied → allowlist computed wrong
+              if (isRelaxedResume && opts.confirmedAction) {
+                const confirmedDenied = event.permissionDenials.some((d: unknown) => {
+                  const denial = d as Record<string, unknown>;
+                  const input = denial["tool_input"] as Record<string, unknown> | undefined;
+                  const cmd = typeof input?.["command"] === "string" ? input["command"] : "";
+                  return cmd.startsWith(opts.confirmedAction ?? "");
+                });
+                if (confirmedDenied) {
+                  const alert =
+                    `Atención: la acción confirmada "${opts.confirmedAction}" fue bloqueada. ` +
+                    `La lista de herramientas permitidas puede ser incorrecta.`;
+                  opts.sendTextAlert?.(alert);
+                }
+              }
             }
 
             if (event.isError) {
@@ -233,15 +302,30 @@ async function runOnce(
     }
   );
 
-  await Promise.all([streamPromise, exitPromise]);
-  const { code, signal } = await exitPromise;
+  const [, { code, signal }] = await Promise.all([streamPromise, exitPromise]);
 
   clearHeartbeat();
 
   // Classify outcome
   if (ctx.cancelled) {
-    // User-initiated cancel — benign, distinct outcome
     return { kind: "cancelled", sessionId };
+  }
+
+  // Mid-stream confirmation/input detected → return appropriate outcome
+  if (detectedConfirmation !== null) {
+    return {
+      kind: "needs_confirmation",
+      sessionId: sessionId ?? "",
+      action: detectedConfirmation,
+    };
+  }
+
+  if (detectedInput !== null) {
+    return {
+      kind: "needs_input",
+      sessionId: sessionId ?? "",
+      question: detectedInput,
+    };
   }
 
   if (resultOutcome) {
@@ -262,7 +346,7 @@ async function runOnce(
 
   // Shape A or C: exited without result line
   const stderr = Buffer.concat(stderrChunks).toString("utf-8").trim();
-  // Signal-terminated (code === null) → truncated (external kill, not a spawn/launch failure)
+  // Signal-terminated (code === null) → truncated (external kill)
   if (code === null) {
     return { kind: "error", shape: "truncated", sessionId, detail: `Signal: ${signal ?? "unknown"}` };
   }
@@ -291,7 +375,9 @@ function buildArgs(opts: RunOptions, cfg: Config): string[] {
     args.push("--resume", opts.resumeSessionId);
   }
 
+  // Allowlist XOR disallowlist — never both (design §2.1, §3.3)
   if (opts.allowedTools && opts.allowedTools.length > 0) {
+    // Strict allowlist for confirmed-action resume (S2-T7)
     args.push("--allowedTools", ...opts.allowedTools);
   } else {
     args.push("--disallowedTools", ...opts.disallowedTools);

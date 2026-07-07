@@ -355,3 +355,186 @@ describe("ClaudeRunner", () => {
     );
   });
 });
+
+// S2-T7: runner.ts S2 extensions — confirmation/input detection + audit + allowlist
+describe("ClaudeRunner S2 extensions", () => {
+  it("<needs_confirmation> mid-stream → outcome is needs_confirmation with action", async () => {
+    const textWithConfirm = {
+      type: "assistant",
+      message: {
+        content: [{
+          type: "text",
+          text: "I need to push. <needs_confirmation>git push origin dev</needs_confirmation>\n<voice_summary>Necesito tu confirmación.</voice_summary>",
+        }],
+      },
+    };
+    const ndjson = makeNdjsonLines([INIT_LINE, textWithConfirm, SUCCESS_RESULT]);
+    spawnMock.mockReturnValueOnce(makeFakeProc(ndjson, 0) as ReturnType<typeof spawn>);
+
+    const onNeedsConfirmation = vi.fn();
+    const runner = createClaudeRunner(BASE_CFG);
+    const outcome = await runner.run({ ...BASE_OPTS, onNeedsConfirmation });
+
+    expect(outcome.kind).toBe("needs_confirmation");
+    if (outcome.kind === "needs_confirmation") {
+      expect(outcome.action).toBe("git push origin dev");
+      expect(outcome.sessionId).toBe("c3321d82-fd22-42fb-9e52-c6361226e7ef");
+    }
+    expect(onNeedsConfirmation).toHaveBeenCalledWith(
+      "git push origin dev",
+      expect.any(String)
+    );
+  });
+
+  it("split <needs_confirmation> tag across two text chunks → still detected", async () => {
+    const chunk1 = {
+      type: "assistant",
+      message: { content: [{ type: "text", text: "I need to run <needs_confirm" }] },
+    };
+    const chunk2 = {
+      type: "assistant",
+      message: { content: [{ type: "text", text: "ation>git push origin dev</needs_confirmation>" }] },
+    };
+    const ndjson = makeNdjsonLines([INIT_LINE, chunk1, chunk2, SUCCESS_RESULT]);
+    spawnMock.mockReturnValueOnce(makeFakeProc(ndjson, 0) as ReturnType<typeof spawn>);
+
+    const onNeedsConfirmation = vi.fn();
+    const runner = createClaudeRunner(BASE_CFG);
+    const outcome = await runner.run({ ...BASE_OPTS, onNeedsConfirmation });
+
+    expect(outcome.kind).toBe("needs_confirmation");
+    if (outcome.kind === "needs_confirmation") {
+      expect(outcome.action).toBe("git push origin dev");
+    }
+  });
+
+  it("<needs_input> mid-stream → outcome is needs_input with question", async () => {
+    const textWithInput = {
+      type: "assistant",
+      message: {
+        content: [{
+          type: "text",
+          text: "I have a question. <needs_input>¿Cuál es la estrategia de entrega?</needs_input>\n<voice_summary>Tengo una pregunta.</voice_summary>",
+        }],
+      },
+    };
+    const ndjson = makeNdjsonLines([INIT_LINE, textWithInput, SUCCESS_RESULT]);
+    spawnMock.mockReturnValueOnce(makeFakeProc(ndjson, 0) as ReturnType<typeof spawn>);
+
+    const onNeedsInput = vi.fn();
+    const runner = createClaudeRunner(BASE_CFG);
+    const outcome = await runner.run({ ...BASE_OPTS, onNeedsInput });
+
+    expect(outcome.kind).toBe("needs_input");
+    if (outcome.kind === "needs_input") {
+      expect(outcome.question).toContain("estrategia");
+    }
+    expect(onNeedsInput).toHaveBeenCalled();
+  });
+
+  it("allowlist-only invocation uses --allowedTools flag (not --disallowedTools)", async () => {
+    const ndjson = makeNdjsonLines([INIT_LINE, SUCCESS_RESULT]);
+    spawnMock.mockReturnValueOnce(makeFakeProc(ndjson, 0) as ReturnType<typeof spawn>);
+
+    const runner = createClaudeRunner(BASE_CFG);
+    await runner.run({
+      ...BASE_OPTS,
+      allowedTools: ["Bash(git push origin dev*)"],
+    });
+
+    const spawnArgs = spawnMock.mock.calls[0]?.[1] as string[];
+    expect(spawnArgs).toContain("--allowedTools");
+    expect(spawnArgs).not.toContain("--disallowedTools");
+    expect(spawnArgs).toContain("Bash(git push origin dev*)");
+  });
+
+  it("audit text alert fires when tool exceeds confirmed scope during relaxed resume", async () => {
+    const unexpectedTool = {
+      type: "assistant",
+      message: {
+        content: [{ type: "tool_use", name: "Bash", input: { command: "rm -rf /tmp/test" }, id: "tu-bad" }],
+      },
+    };
+    const ndjson = makeNdjsonLines([INIT_LINE, unexpectedTool, SUCCESS_RESULT]);
+    spawnMock.mockReturnValueOnce(makeFakeProc(ndjson, 0) as ReturnType<typeof spawn>);
+
+    const sendTextAlert = vi.fn();
+    const runner = createClaudeRunner(BASE_CFG);
+    await runner.run({
+      ...BASE_OPTS,
+      allowedTools: ["Bash(git push origin dev*)"],
+      confirmedAction: "git push origin dev",
+      sendTextAlert,
+    });
+
+    // The tool "Bash(rm -rf /tmp/test)" does not match "git push origin dev"
+    expect(sendTextAlert).toHaveBeenCalledWith(
+      expect.stringContaining("Atención")
+    );
+  });
+
+  it("CRITICAL-3: shell-chained command 'git push origin dev && rm -rf /' fires text alert even though it starts with confirmed action", async () => {
+    const chainedTool = {
+      type: "assistant",
+      message: {
+        content: [{ type: "tool_use", name: "Bash", input: { command: "git push origin dev && rm -rf /" }, id: "tu-chain" }],
+      },
+    };
+    const ndjson = makeNdjsonLines([INIT_LINE, chainedTool, SUCCESS_RESULT]);
+    spawnMock.mockReturnValueOnce(makeFakeProc(ndjson, 0) as ReturnType<typeof spawn>);
+
+    const sendTextAlert = vi.fn();
+    const runner = createClaudeRunner(BASE_CFG);
+    await runner.run({
+      ...BASE_OPTS,
+      allowedTools: ["Bash(git push origin dev*)"],
+      confirmedAction: "git push origin dev",
+      sendTextAlert,
+    });
+
+    // "git push origin dev && rm -rf /" !== "git push origin dev" → must alert
+    expect(sendTextAlert).toHaveBeenCalledWith(
+      expect.stringContaining("Atención")
+    );
+  });
+
+  it("CRITICAL-3: exact command match does NOT fire text alert", async () => {
+    const exactTool = {
+      type: "assistant",
+      message: {
+        content: [{ type: "tool_use", name: "Bash", input: { command: "git push origin dev" }, id: "tu-exact" }],
+      },
+    };
+    const ndjson = makeNdjsonLines([INIT_LINE, exactTool, SUCCESS_RESULT]);
+    spawnMock.mockReturnValueOnce(makeFakeProc(ndjson, 0) as ReturnType<typeof spawn>);
+
+    const sendTextAlert = vi.fn();
+    const runner = createClaudeRunner(BASE_CFG);
+    await runner.run({
+      ...BASE_OPTS,
+      allowedTools: ["Bash(git push origin dev*)"],
+      confirmedAction: "git push origin dev",
+      sendTextAlert,
+    });
+
+    // Exact match → no alert
+    expect(sendTextAlert).not.toHaveBeenCalled();
+  });
+
+  it("permission_denials audit: onAudit fires for non-empty denials", async () => {
+    const resultWithDenials = {
+      ...SUCCESS_RESULT,
+      permission_denials: [{ tool_name: "Bash", tool_use_id: "tu-1", tool_input: { command: "git push" } }],
+    };
+    const ndjson = makeNdjsonLines([INIT_LINE, resultWithDenials]);
+    spawnMock.mockReturnValueOnce(makeFakeProc(ndjson, 0) as ReturnType<typeof spawn>);
+
+    const onAudit = vi.fn();
+    const runner = createClaudeRunner(BASE_CFG);
+    await runner.run({ ...BASE_OPTS, onAudit });
+
+    expect(onAudit).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "permission_denial" })
+    );
+  });
+});
