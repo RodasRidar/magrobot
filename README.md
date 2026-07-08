@@ -119,23 +119,17 @@ Los demás valores tienen valores por defecto y son opcionales.
 ### 6. Configurar repos.json
 
 Edita `repos.json` con los repositorios que quieres manejar desde el bot.
-El formato es un **array de objetos** con `alias` y `path` absoluto:
+El formato es un **objeto** que mapea cada alias a su ruta absoluta:
 
 ```json
-[
-  {
-    "alias": "magronat",
-    "path": "/Users/richard/dev/magronat"
-  },
-  {
-    "alias": "magroscrapper",
-    "path": "/Users/richard/dev/magroscrapper"
-  }
-]
+{
+  "magronat": "/Users/richard/dev/magronat",
+  "magroscrapper": "/Users/richard/dev/magroscrapper"
+}
 ```
 
-El `alias` es el nombre corto que usas en los comandos (`/repo magronat`).
-La `path` debe ser la ruta absoluta al directorio raíz del repositorio en tu máquina.
+El alias (la clave) es el nombre corto que usas en los comandos (`/repo magronat`).
+El valor debe ser la ruta absoluta al directorio raíz del repositorio en tu máquina.
 
 ---
 

@@ -4,11 +4,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-export interface RepoEntry {
-  alias: string;
-  path: string;
-}
-
 export interface Config {
   botToken: string;
   authorizedChatId: number;
@@ -46,6 +41,35 @@ const DEFAULT_BLOCKLIST: string[] = [
   "Bash(DROP TABLE*)",
   "Bash(DROP DATABASE*)",
 ];
+
+/**
+ * Parse the raw contents of repos.json.
+ * Expected shape: a JSON object mapping alias -> absolute repo path,
+ * e.g. { "magronat": "/Users/you/dev/magronat" }.
+ * Throws with an actionable message on any malformed input.
+ */
+export function parseReposJson(raw: string): Record<string, string> {
+  const parsed = JSON.parse(raw) as unknown;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(
+      'repos.json must be a JSON object mapping alias -> absolute path, e.g. { "magronat": "/Users/you/dev/magronat" }.'
+    );
+  }
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  if (entries.length === 0) {
+    throw new Error("repos.json must define at least one repo.");
+  }
+  const repos: Record<string, string> = {};
+  for (const [alias, repoPath] of entries) {
+    if (typeof repoPath !== "string" || repoPath.trim() === "") {
+      throw new Error(
+        `repos.json entry "${alias}" must map to a non-empty absolute path string. Got: ${JSON.stringify(repoPath)}`
+      );
+    }
+    repos[alias] = repoPath;
+  }
+  return repos;
+}
 
 export function loadConfig(): Config {
   const botToken = process.env["BOT_TOKEN"];
@@ -92,23 +116,12 @@ export function loadConfig(): Config {
 
   const disallowedTools = [...DEFAULT_BLOCKLIST, ...extraBlocklist];
 
-  // Load repos.json
+  // Load repos.json — a JSON object mapping alias -> absolute repo path.
   const reposJsonPath = path.join(process.cwd(), "repos.json");
-  let repos: Record<string, string> = {};
+  let repos: Record<string, string>;
   try {
     const raw = fs.readFileSync(reposJsonPath, "utf-8");
-    const entries = JSON.parse(raw) as RepoEntry[];
-    if (!Array.isArray(entries) || entries.length === 0) {
-      throw new Error("repos.json must be a non-empty array of repo entries.");
-    }
-    for (const entry of entries) {
-      if (!entry.alias || !entry.path) {
-        throw new Error(
-          `Each repos.json entry must have 'alias' and 'path' fields. Got: ${JSON.stringify(entry)}`
-        );
-      }
-      repos[entry.alias] = entry.path;
-    }
+    repos = parseReposJson(raw);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to load repos.json: ${msg}`);
