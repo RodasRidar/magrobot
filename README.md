@@ -135,6 +135,19 @@ El valor debe ser la ruta absoluta al directorio raíz del repositorio en tu má
 
 ## Ejecución
 
+### Arranque de un solo comando (recomendado)
+
+```bash
+bash run.sh
+```
+
+`run.sh` verifica la configuración y las dependencias antes de arrancar: crea
+`.env` y `repos.json` desde las plantillas si faltan, comprueba que `BOT_TOKEN`
+y `AUTHORIZED_CHAT_ID` estén completos, valida que `ffmpeg`, whisper.cpp y
+`claude` estén disponibles (si falta alguno, indica ejecutar `bash setup.sh`),
+instala dependencias de Node si es necesario, y solo entonces inicia el bot.
+Si algo falta, muestra exactamente qué completar y se detiene sin arrancar a medias.
+
 ### Modo desarrollo (una sola sesión de terminal)
 
 ```bash
